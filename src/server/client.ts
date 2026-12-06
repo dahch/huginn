@@ -256,6 +256,12 @@ export async function prompt(
     text: string;
     agent?: string;
     model?: ModelRef;
+    /**
+     * The thinking effort for this turn (ADR-80). The caller that claims
+     * `capabilities.reasoningEffort` forwards it; a server that does not know the
+     * field ignores it, which is the same fail-open rule the native runtime uses.
+     */
+    reasoning?: string;
     timeoutMs?: number;
     /**
      * Directory the server-side session is scoped to. Forwarded as the SDK
@@ -274,6 +280,7 @@ export async function prompt(
       text: opts.text,
       agent: opts.agent,
       model: opts.model,
+      ...(opts.reasoning ? { reasoning: opts.reasoning } : {}),
       directory: opts.directory,
       timeoutMs: opts.timeoutMs,
     });
@@ -291,6 +298,10 @@ export async function prompt(
   };
   if (opts.agent) body.agent = opts.agent;
   if (opts.model) body.model = { providerID: opts.model.providerID, modelID: opts.model.modelID };
+  // The v1 body carries the effort in the same envelope as the model, so an
+  // opencode build that understands it gets the role's level and one that does
+  // not drops a field it never reads.
+  if (opts.reasoning) body.reasoning = opts.reasoning;
 
   return withTimeout(
     opts.timeoutMs,

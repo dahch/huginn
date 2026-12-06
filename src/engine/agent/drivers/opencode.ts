@@ -359,6 +359,13 @@ export function createOpencodePort(options: OpencodePortOptions = {}): RuntimePo
             text: request.text,
             agent: request.agent,
             model: modelRef,
+            // This driver claims `capabilities.reasoningEffort`, and the contract
+            // says such a driver forwards the level **per turn**; it used to drop
+            // it, so `--reasoning judge=high` was decorative on opencode.
+            // This driver claims `capabilities.reasoningEffort`, and the contract
+            // says such a driver forwards the level **per turn**; it used to drop
+            // it, so `--reasoning judge=high` was decorative on opencode.
+            ...(request.reasoning ? { reasoning: request.reasoning } : {}),
             timeoutMs: request.timeoutMs,
             directory: request.directory ?? defaultDirectory,
             v2: legacy.v2Auth?.(),
