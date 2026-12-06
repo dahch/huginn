@@ -12,6 +12,18 @@ import { THEME } from "./theme.js";
 export interface ModelPickerResult {
   thinker: string;
   executor: string;
+  /**
+   * The judge role (ADR-80). Blank means "follow the executor", which is what an
+   * unset judge has always meant; the picker offers the executor as its seed so
+   * the common case is one Enter away.
+   */
+  judge: string;
+  /**
+   * The thinking effort chosen per role, only for the models whose catalog
+   * reported levels (ADR-80). A role absent from this map keeps its model's own
+   * default, which is what every runtime does when no effort is sent.
+   */
+  reasoning?: Partial<Record<"thinker" | "executor" | "judge", string>>;
   saveScope: "project" | "global" | "session";
 }
 
@@ -19,6 +31,7 @@ export interface ModelPickerModalProps {
   runtime: ModelCatalogSource;
   initialThinker?: string;
   initialExecutor?: string;
+  initialJudge?: string;
   onSelect: (result: ModelPickerResult) => void;
   onCancel: () => void;
   /**
@@ -32,7 +45,17 @@ export interface ModelPickerModalProps {
   defaultSaveScope?: ModelPickerResult["saveScope"];
 }
 
-type PickerStep = "thinker" | "executor" | "saveScope";
+type PickerStep = "thinker" | "executor" | "judge" | "reasoning" | "saveScope";
+
+/** The roles, in the order the picker walks them. */
+const ROLE_ORDER = ["thinker", "executor", "judge"] as const;
+type PickerRole = (typeof ROLE_ORDER)[number];
+
+const ROLE_LABEL: Record<PickerRole, string> = {
+  thinker: "Thinker (Orchestrator)",
+  executor: "Executor (Implementation)",
+  judge: "Judge (Review & Corrections)",
+};
 
 const PERSISTENCE_OPTIONS: Array<{
   id: "project" | "global" | "session";
@@ -79,12 +102,12 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
   runtime,
   initialThinker,
   initialExecutor,
+  initialJudge,
   onSelect,
   onCancel,
   saveScopeStep = "ask",
   defaultSaveScope = "project",
 }: ModelPickerModalProps) {
-  const totalSteps = saveScopeStep === "skip" ? 2 : 3;
   const [step, setStep] = useState<PickerStep>("thinker");
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -94,6 +117,15 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [selectedThinker, setSelectedThinker] = useState(initialThinker ?? "");
   const [selectedExecutor, setSelectedExecutor] = useState(initialExecutor ?? "");
+  const [selectedJudge, setSelectedJudge] = useState(initialJudge ?? "");
+  /**
+   * The effort chosen per role. `undefined` per role means "not chosen", which
+   * the result omits so the model keeps its own default; the reasoning step only
+   * offers a role whose model reported levels (ADR-80).
+   */
+  const [reasoning, setReasoning] = useState<Partial<Record<PickerRole, string>>>({});
+  const [reasoningRole, setReasoningRole] = useState(0);
+  const [reasoningIndex, setReasoningIndex] = useState(0);
   const [persistenceIndex, setPersistenceIndex] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -120,6 +152,19 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
         setSelectedThinker((prev) => prev || catalog.models[0]?.id || "");
         setSelectedExecutor(
           (prev) => prev || catalog.models[1]?.id || catalog.models[0]?.id || "",
+        );
+        // The judge seeds from the executor (where REVIEW ran before the role
+        // existed) or from the caller's current judge; with no catalog at all it
+        // stays blank until the executor step fills it, so an empty-discovery
+        // runtime still walks all three roles instead of stalling here.
+        setSelectedJudge(
+          (prev) =>
+            prev ||
+            catalog.models[2]?.id ||
+            catalog.models[1]?.id ||
+            catalog.models[0]?.id ||
+            initialJudge ||
+            "",
         );
       } catch (err) {
         // The helper absorbs every discovery failure, so this branch only guards
@@ -164,8 +209,39 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     const hints: string[] = [];
     if (initialThinker) hints.push(`${sanitizeTerminalText(initialThinker)} (current thinker)`);
     if (initialExecutor) hints.push(`${sanitizeTerminalText(initialExecutor)} (current executor)`);
+    if (initialJudge) hints.push(`${sanitizeTerminalText(initialJudge)} (current judge)`);
     return hints;
-  }, [initialThinker, initialExecutor]);
+  }, [initialThinker, initialExecutor, initialJudge]);
+
+  /** The catalog entry behind a `provider/model` reference, when it is listed. */
+  const modelInfo = (reference: string): ModelInfo | undefined =>
+    availableModels.find((model) => model.id === reference);
+
+  /**
+   * The roles the reasoning step applies to: those whose chosen model reported
+   * levels. A model with none is not offered, because a control that the runtime
+   * would drop is worse than no control (ADR-80).
+   */
+  const effortRoles = useMemo(() => {
+    const chosen: Record<PickerRole, string> = {
+      thinker: selectedThinker,
+      executor: selectedExecutor,
+      judge: selectedJudge,
+    };
+    return ROLE_ORDER.filter((role) => {
+      const efforts = modelInfo(chosen[role])?.reasoningEfforts;
+      return Array.isArray(efforts) && efforts.length > 0;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedThinker, selectedExecutor, selectedJudge, availableModels]);
+
+  /** The levels for the role currently being configured. */
+  const currentEfforts = (): string[] => {
+    const role = effortRoles[reasoningRole];
+    if (!role) return [];
+    const chosen = role === "thinker" ? selectedThinker : role === "executor" ? selectedExecutor : selectedJudge;
+    return modelInfo(chosen)?.reasoningEfforts ?? [];
+  };
 
   // Ref bridge ensures useInput callbacks always access the freshest state/props
   // even under React 19's useEffectEvent memoization in Ink reconciler.
@@ -177,6 +253,11 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     availableModels,
     selectedThinker,
     selectedExecutor,
+    selectedJudge,
+    reasoning,
+    reasoningRole,
+    reasoningIndex,
+    effortRoles,
     persistenceIndex,
     runtime,
     onSelect,
@@ -192,6 +273,11 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     availableModels,
     selectedThinker,
     selectedExecutor,
+    selectedJudge,
+    reasoning,
+    reasoningRole,
+    reasoningIndex,
+    effortRoles,
     persistenceIndex,
     runtime,
     onSelect,
@@ -224,6 +310,8 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
           cur.onSelect({
             thinker: cur.selectedThinker,
             executor: cur.selectedExecutor,
+            judge: cur.selectedJudge,
+            ...(Object.keys(cur.reasoning).length > 0 ? { reasoning: cur.reasoning } : {}),
             saveScope: chosen,
           });
         } catch (err) {
@@ -249,7 +337,70 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
       return;
     }
 
-    // Step thinker or executor
+    if (cur.step === "reasoning") {
+      const levels = currentEfforts();
+      if (key.upArrow || input === "k") {
+        setErrorMsg(null);
+        setReasoningIndex((i) => (i > 0 ? i - 1 : levels.length - 1));
+        return;
+      }
+      if (key.downArrow || input === "j") {
+        setErrorMsg(null);
+        setReasoningIndex((i) => (i < levels.length - 1 ? i + 1 : 0));
+        return;
+      }
+      if (key.return) {
+        setErrorMsg(null);
+        const role = cur.effortRoles[cur.reasoningRole];
+        const level = levels[cur.reasoningIndex];
+        if (role && level) {
+          setReasoning((prev) => ({ ...prev, [role]: level }));
+        }
+        // The next role that still needs a level, or the persistence step.
+        const nextRole = cur.reasoningRole + 1;
+        if (nextRole < cur.effortRoles.length) {
+          setReasoningRole(nextRole);
+          setReasoningIndex(0);
+        } else if (cur.saveScopeStep === "skip") {
+          try {
+            cur.onSelect({
+              thinker: cur.selectedThinker,
+              executor: cur.selectedExecutor,
+              judge: cur.selectedJudge,
+              ...(Object.keys(cur.reasoning).length > 0 ? { reasoning: cur.reasoning } : {}),
+              saveScope: cur.defaultSaveScope,
+            });
+          } catch (err) {
+            setErrorMsg((err as Error).message || "Failed to confirm model selection");
+          }
+        } else {
+          setStep("saveScope");
+        }
+        return;
+      }
+      // A role is skippable: an unset effort is the model's own default.
+      if (input === "s" || input === "S") {
+        const nextRole = cur.reasoningRole + 1;
+        if (nextRole < cur.effortRoles.length) {
+          setReasoningRole(nextRole);
+          setReasoningIndex(0);
+        } else if (cur.saveScopeStep === "skip") {
+          cur.onSelect({
+            thinker: cur.selectedThinker,
+            executor: cur.selectedExecutor,
+            judge: cur.selectedJudge,
+            ...(Object.keys(cur.reasoning).length > 0 ? { reasoning: cur.reasoning } : {}),
+            saveScope: cur.defaultSaveScope,
+          });
+        } else {
+          setStep("saveScope");
+        }
+        return;
+      }
+      return;
+    }
+
+    // Step thinker, executor or judge
     if (key.upArrow) {
       setErrorMsg(null);
       setSelectedIndex((i) => Math.max(0, i - 1));
@@ -284,7 +435,12 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
             modelId = `${cur.runtime.id}/${trimmed}`;
           }
         } else {
-          modelId = cur.step === "thinker" ? cur.selectedThinker : cur.selectedExecutor;
+          modelId =
+            cur.step === "thinker"
+              ? cur.selectedThinker
+              : cur.step === "executor"
+                ? cur.selectedExecutor
+                : cur.selectedJudge;
           if (catalogHasBareIds) requireQualified = false;
         }
       }
@@ -309,24 +465,58 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
         setStep("executor");
         setFilter("");
         setSelectedIndex(0);
-      } else {
+        return;
+      }
+      if (cur.step === "executor") {
         setSelectedExecutor(modelId);
+        // A judge chosen before this point stays; an unset (or still-following)
+        // judge becomes the executor, which is exactly what "unset" means for the
+        // role and what keeps a runtime with no catalog usable.
+        setSelectedJudge((prev) =>
+          prev && prev !== cur.selectedExecutor && prev !== cur.selectedThinker ? prev : modelId,
+        );
+        setStep("judge");
         setFilter("");
         setSelectedIndex(0);
-        if (cur.saveScopeStep === "skip") {
-          // No scope step: the host already owns the destination.
-          try {
-            cur.onSelect({
-              thinker: cur.selectedThinker,
-              executor: modelId,
-              saveScope: cur.defaultSaveScope,
-            });
-          } catch (err) {
-            setErrorMsg((err as Error).message || "Failed to confirm model selection");
-          }
-        } else {
-          setStep("saveScope");
+        return;
+      }
+
+      // The judge step: choosing it finishes the model walk. The thinking step
+      // follows only for the roles whose model reported levels (ADR-80).
+      const chosenEfforts = cur.availableModels.find((m) => m.id === modelId)?.reasoningEfforts;
+      const anyEfforts =
+        (chosenEfforts && chosenEfforts.length > 0) ||
+        cur.availableModels.some(
+          (m) =>
+            (m.id === cur.selectedThinker || m.id === cur.selectedExecutor) &&
+            (m.reasoningEfforts?.length ?? 0) > 0,
+        );
+      if (anyEfforts) {
+        setSelectedJudge(modelId);
+        setReasoningRole(0);
+        setReasoningIndex(0);
+        setStep("reasoning");
+        setFilter("");
+        setSelectedIndex(0);
+        return;
+      }
+      setSelectedJudge(modelId);
+      setFilter("");
+      setSelectedIndex(0);
+      if (cur.saveScopeStep === "skip") {
+        // No scope step: the host already owns the destination.
+        try {
+          cur.onSelect({
+            thinker: cur.selectedThinker,
+            executor: cur.selectedExecutor,
+            judge: modelId,
+            saveScope: cur.defaultSaveScope,
+          });
+        } catch (err) {
+          setErrorMsg((err as Error).message || "Failed to confirm model selection");
         }
+      } else {
+        setStep("saveScope");
       }
       return;
     }
@@ -363,18 +553,26 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     <Modal
       title={
         step === "thinker"
-          ? `MODEL SELECTOR · Step 1/${totalSteps}: Choose Thinker (Architect & Fixes)`
+          ? "MODEL SELECTOR · Step 1: Choose Thinker (Orchestrator)"
           : step === "executor"
-            ? `MODEL SELECTOR · Step 2/${totalSteps}: Choose Executor (Coder & Gates)`
-            : "MODEL SELECTOR · Step 3/3: Save Model Preferences"
+            ? "MODEL SELECTOR · Step 2: Choose Executor (Implementation)"
+            : step === "judge"
+              ? "MODEL SELECTOR · Step 3: Choose Judge (Review & Corrections)"
+              : step === "reasoning"
+                ? "MODEL SELECTOR · Step 4: Thinking Effort"
+                : "MODEL SELECTOR · Step 5: Save Model Preferences"
       }
       subtitle={`Runtime: ${safeRuntimeName} · Current: T: ${
         sanitizeTerminalText(selectedThinker) || "—"
-      } · E: ${sanitizeTerminalText(selectedExecutor) || "—"}`}
+      } · E: ${sanitizeTerminalText(selectedExecutor) || "—"} · J: ${
+        sanitizeTerminalText(selectedJudge) || "—"
+      }`}
       hint={
         step === "saveScope"
           ? "↑/↓ or k/j: navigate · 1/2/3: direct pick · Enter: confirm · Esc: cancel"
-          : "↑/↓: navigate · Enter: select · Type: filter/custom · Esc: cancel"
+          : step === "reasoning"
+            ? "↑/↓: choose level · Enter: set · s: skip this role · Esc: cancel"
+            : "↑/↓: navigate · Enter: select · Type: filter/custom · Esc: cancel"
       }
     >
 
@@ -405,14 +603,41 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
         <Box paddingY={1}>
           <Text color={THEME.warn}>Discovering available models from {safeRuntimeName}...</Text>
         </Box>
+      ) : step === "reasoning" ? (
+        <Box flexDirection="column" marginY={1}>
+          <Text bold color={THEME.warn}>
+            Thinking effort for {ROLE_LABEL[effortRoles[reasoningRole] ?? "thinker"]}
+          </Text>
+          <Text color={THEME.muted}>
+            Only the levels this model reported are offered; skipping keeps the model's own default.
+          </Text>
+          {currentEfforts().map((level, idx) => {
+            const isSelected = idx === reasoningIndex;
+            return (
+              <Box key={level} marginY={0}>
+                <Text bold color={isSelected ? THEME.accent : THEME.muted}>
+                  {isSelected ? " › " : "   "}[{idx + 1}] {level}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
       ) : step === "saveScope" ? (
         <Box flexDirection="column" marginY={1}>
           <Box marginBottom={1}>
             <Text>
               Selected: <Text bold color={THEME.thinker}>{sanitizeTerminalText(selectedThinker)}</Text> (Thinker) ·{" "}
-              <Text bold color={THEME.executor}>{sanitizeTerminalText(selectedExecutor)}</Text> (Executor)
+              <Text bold color={THEME.executor}>{sanitizeTerminalText(selectedExecutor)}</Text> (Executor) ·{" "}
+              <Text bold color={THEME.accent}>{sanitizeTerminalText(selectedJudge)}</Text> (Judge)
             </Text>
           </Box>
+          {Object.keys(reasoning).length > 0 ? (
+            <Box marginBottom={1}>
+              <Text color={THEME.muted}>
+                Thinking: {Object.entries(reasoning).map(([role, level]) => `${role}=${level}`).join(" · ")}
+              </Text>
+            </Box>
+          ) : null}
           <Text bold color={THEME.warn}>
             Where would you like to save these model settings as default?
           </Text>

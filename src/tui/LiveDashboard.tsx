@@ -36,6 +36,7 @@ import { HelpModal } from "./HelpModal";
 import { SkillsModal } from "./SkillsModal";
 import { AgentPickerModal, type AgentScope } from "./AgentPickerModal";
 import { ProfilePickerModal, type ProfileScope } from "./ProfilePickerModal";
+import { ProviderWizardModal, type ProviderWizardResult } from "./ProviderWizardModal";
 import { findCommand, matchCommands, type SlashCommand } from "./commandRegistry.js";
 import { profileSpec, type ProfileName } from "../engine/profiles.js";
 import {
@@ -684,6 +685,7 @@ function RefineView({
   const [showSkills, setShowSkills] = useState<boolean>(false);
   const [showAgentPicker, setShowAgentPicker] = useState<boolean>(false);
   const [showProfilePicker, setShowProfilePicker] = useState<boolean>(false);
+  const [showProviderWizard, setShowProviderWizard] = useState<boolean>(false);
   const [currentRuntimeName, setCurrentRuntimeName] = useState<string>(live.runtime.name);
   const [availableSkills, setAvailableSkills] = useState<Skill[]>(() => loadSkills(cfg.projectPath));
   const [confirmQuit, setConfirmQuit] = useState(false);
@@ -696,6 +698,8 @@ function RefineView({
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
   const [currentThinker, setCurrentThinker] = useState(cfg.thinker);
   const [currentExecutor, setCurrentExecutor] = useState(cfg.executor);
+  // The judge follows the executor until the user picks one of its own (ADR-80).
+  const [currentJudge, setCurrentJudge] = useState(cfg.judge ?? cfg.executor);
   const [focus, setFocus] = useState<FocusTarget>("composer");
   /** Remembered conversation/stream share (Ctrl+↑/↓); `0.58` is the old fixed split. */
   const [splitRatio, setSplitRatio] = useState(DEFAULT_SPLIT_RATIO);
@@ -945,7 +949,7 @@ function RefineView({
   // budget: the log tail steps aside so none of them can push the input row or
   // the frame off-screen (AC-28.4 / REV-303). A decision especially needs the
   // rows: its frame is reserved in full before the composer (REQ-69).
-  if (decision || suggestionsOpen || showAgentPicker || showProfilePicker) maxLogsAllowed = 0;
+  if (decision || suggestionsOpen || showAgentPicker || showProfilePicker || showProviderWizard) maxLogsAllowed = 0;
 
   const visibleLogs = logs.slice(-maxLogsAllowed);
   /** The visible/recent tail holds an error: it must stay visible instead of collapsing. */
@@ -996,7 +1000,8 @@ function RefineView({
     showHelp ||
     showSkills ||
     showAgentPicker ||
-    showProfilePicker;
+    showProfilePicker ||
+    showProviderWizard;
   const viewportReservedRows =
     (suggestionsOpen ? VIEWPORT_RESERVED_ROWS_OPEN : VIEWPORT_RESERVED_ROWS_CLOSED) +
     (fullScreenModalOpen ? MODAL_COMPACT_RESERVE_ROWS : 0);
@@ -1543,6 +1548,15 @@ function RefineView({
         }
         return;
       }
+      case "/provider": {
+        // The interactive alternative to hand-editing the `providers` block
+        // (ADR-80): the wizard validates with the loader's own rules. The
+        // acknowledgement lands in the conversation too, because the modal covers
+        // the chat card while it is open.
+        emitSystem(okFeedback("Provider wizard open — Esc cancels, Enter advances."));
+        setShowProviderWizard(true);
+        return;
+      }
       case "/agent": {
         if (!args) {
           // AC-33.1: selectable, not memorised — the picker replaces the old list.
@@ -1574,6 +1588,31 @@ function RefineView({
       }
     }
   };
+
+  /**
+   * Persist a provider the wizard validated (ADR-80).
+   *
+   * The write comes first, like every other settings modal: a failed save must
+   * leave the console disagreeing with nothing, and the message names the file.
+   */
+  const handleProviderSaved = useCallback(
+    (result: ProviderWizardResult) => {
+      const targetPath = getProjectConfigPath(cfg.projectPath);
+      try {
+        saveUserConfig(cfg.projectPath, result.patch);
+      } catch (err) {
+        emitSystem(failureFeedback("The provider was not saved", configSaveStep(targetPath), err));
+        return;
+      }
+      setShowProviderWizard(false);
+      emitSystem(
+        okFeedback(
+          `Provider "${result.id}" added to .huginn/config.json — use it as ${result.id}/<model>; /doctor re-checks it.`,
+        ),
+      );
+    },
+    [cfg.projectPath],
+  );
 
   /**
    * Apply a profile chosen in the picker (REQ-54). The scope says whether it is
@@ -1612,10 +1651,16 @@ function RefineView({
             ? getUserConfigPath()
             : "";
       try {
+        const persisted = {
+          thinker: result.thinker,
+          executor: result.executor,
+          ...(result.judge ? { judge: result.judge } : {}),
+          ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+        };
         if (result.saveScope === "project") {
-          saveUserConfig(cfg.projectPath, { thinker: result.thinker, executor: result.executor });
+          saveUserConfig(cfg.projectPath, persisted);
         } else if (result.saveScope === "global") {
-          saveGlobalUserConfig({ thinker: result.thinker, executor: result.executor });
+          saveGlobalUserConfig(persisted);
         }
       } catch (err) {
         const hint = configSaveStep(targetPath);
@@ -1625,7 +1670,11 @@ function RefineView({
       }
 
       try {
-        live.updateModels({ thinker: result.thinker, executor: result.executor });
+        live.updateModels({
+          thinker: result.thinker,
+          executor: result.executor,
+          ...(result.judge ? { judge: result.judge } : {}),
+        });
       } catch (err) {
         emitSystem(failureFeedback("Failed to update models", NEXT_STEP.modelSelection, err));
         throw new Error(failureHeadline("Failed to update models", NEXT_STEP.modelSelection));
@@ -1633,6 +1682,7 @@ function RefineView({
 
       setCurrentThinker(result.thinker);
       setCurrentExecutor(result.executor);
+      setCurrentJudge(result.judge || result.executor);
       const scopeMsg =
         result.saveScope === "project"
           ? "saved to project config (.huginn/config.json)"
@@ -1641,7 +1691,12 @@ function RefineView({
             : "session only";
       emitSystem(
         okFeedback(
-          `Active models updated: thinker = ${result.thinker}, executor = ${result.executor} (${scopeMsg})`,
+          `Active models updated: thinker = ${result.thinker}, executor = ${result.executor}` +
+            `, judge = ${result.judge || result.executor}` +
+            (result.reasoning
+              ? ` · thinking: ${Object.entries(result.reasoning).map(([role, level]) => `${role}=${level}`).join(", ")}`
+              : "") +
+            ` (${scopeMsg})`,
         ),
       );
       setShowModelPicker(false);
@@ -1927,7 +1982,8 @@ function RefineView({
       showHelp ||
       showSkills ||
       showAgentPicker ||
-      showProfilePicker
+      showProfilePicker ||
+      showProviderWizard
     ) {
       return;
     }
@@ -2323,6 +2379,7 @@ function RefineView({
           runtime={live.runtime}
           initialThinker={currentThinker}
           initialExecutor={currentExecutor}
+          initialJudge={currentJudge}
           onSelect={handleModelSelect}
           onCancel={() => setShowModelPicker(false)}
         />
@@ -2358,6 +2415,11 @@ function RefineView({
             })();
           }}
           onCancel={() => setShowAgentPicker(false)}
+        />
+      ) : showProviderWizard ? (
+        <ProviderWizardModal
+          onSave={(result) => handleProviderSaved(result)}
+          onCancel={() => setShowProviderWizard(false)}
         />
       ) : showProfilePicker ? (
         <ProfilePickerModal
@@ -2422,7 +2484,8 @@ function RefineView({
         !showHelp &&
         !showSkills &&
         !showAgentPicker &&
-        !showProfilePicker && (
+        !showProfilePicker &&
+        !showProviderWizard && (
         <>
           <ChatInputRow
             value={search ? search.query : draftInput}

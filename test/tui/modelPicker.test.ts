@@ -80,7 +80,7 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 50));
     instance.unmount();
 
-    expect(output).toContain("MODEL SELECTOR · Step 1/3");
+    expect(output).toContain("MODEL SELECTOR · Step 1: Choose Thinker");
     expect(output).toContain("Claude 3.7 Sonnet");
     expect(output).toContain("GPT-5.1 Codex");
     expect(output).toContain("Runtime: OpenCode");
@@ -108,6 +108,10 @@ describe("ModelPickerModal Component", () => {
     // provider/model check), advancing to the executor step.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
     stdin.write("1");
@@ -263,7 +267,7 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 40));
     instance.unmount();
 
-    expect(output).toContain("Step 2/3: Choose Executor");
+    expect(output).toContain("Step 2: Choose Executor");
   });
 
   it("prefers getModelCatalog and surfaces its reason instead of the generic copy (AC-27.4)", async () => {
@@ -390,6 +394,10 @@ describe("ModelPickerModal Component", () => {
     // Empty filter + Enter → falls back to the prop-supplied current models.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 40));
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 40));
     stdin.write("1");
@@ -548,7 +556,7 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 60));
     instance.unmount();
 
-    expect(output).toContain("Step 2/3: Choose Executor");
+    expect(output).toContain("Step 2: Choose Executor");
   });
 
   it("transitions thinker -> executor -> saveScope and invokes onSelect", async () => {
@@ -586,6 +594,10 @@ describe("ModelPickerModal Component", () => {
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 60));
 
+    // Step 3: judge — Enter accepts the seeded judge.
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 60));
+
     // Step 3: Choose persistence scope: press '1' for project
     stdin.write("1");
     await new Promise((r) => setTimeout(r, 30));
@@ -593,7 +605,7 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 60));
     instance.unmount();
 
-    expect(output).toContain("Step 3/3: Save Model");
+    expect(output).toContain("Step 5: Save Model");
     expect(output).toContain("Preferences");
     expect(output).toContain("Save to .huginn/config.json");
     expect(output).toContain("Session Only");
@@ -629,19 +641,22 @@ describe("ModelPickerModal Component", () => {
 
     await new Promise((r) => setTimeout(r, 60));
 
-    // Two steps, not three: the wizard never asks where to save.
+    // The three roles are always walked; only the persistence step is skipped
+    // because the wizard already owns the destination.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 60));
     stdin.write("\u001B[B");
     await new Promise((r) => setTimeout(r, 30));
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 60));
+    // Judge: the role the picker gained in ADR-80.
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 60));
     instance.unmount();
 
-    // The last painted frame is the executor step; the thinker frame has
-    // already been erased by the time this reads.
-    expect(output).toContain("Step 2/2");
-    expect(output).not.toContain("Step 3/3");
+    // The last painted frame is the judge step; the thinker frame has already
+    // been erased by the time this reads.
+    expect(output).toContain("Step 3: Choose Judge");
     expect(output).not.toContain("Save Model Preferences");
     expect(onSelect).toHaveBeenCalledTimes(1);
     const result: ModelPickerResult = onSelect.mock.calls[0][0];
@@ -672,6 +687,10 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 30));
 
     // Select executor
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Select judge (ADR-80)
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 30));
 
@@ -711,6 +730,10 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 50));
 
     // Press Return on executor (selects default)
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
 
@@ -792,6 +815,10 @@ describe("ModelPickerModal Component", () => {
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 30));
 
+    // Select judge (ADR-80)
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 30));
+
     // Confirm saveScope -> throws error
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
@@ -823,6 +850,10 @@ describe("ModelPickerModal Component", () => {
     await new Promise((r) => setTimeout(r, 30));
 
     // Executor selection -> Return
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Judge selection -> Return
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 30));
 
@@ -882,7 +913,11 @@ describe("ModelPickerModal Component", () => {
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 30));
 
-    // Step 3: saveScope step
+    // Step 3: Judge -> Return
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Step 4: saveScope step
     // Initial index is 0 ("project")
     // Press 'k' (up) -> wrap around to index 2 ("session")
     stdin.write("k");
@@ -957,7 +992,7 @@ describe("ModelPickerModal Component", () => {
     expect(output).toContain("Gemini 2.5 Pro");
     expect(output).toContain("gemi");
     // Verifies transition to Step 2 (executor)
-    expect(output).toContain("Step 2/3: Choose Executor");
+    expect(output).toContain("Step 2: Choose Executor");
   });
 
   it("navigates model catalog with up and down arrow keys in thinker step", async () => {
@@ -997,6 +1032,10 @@ describe("ModelPickerModal Component", () => {
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 40));
 
+    // In judge step, select default
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 40));
+
     // In saveScope, confirm
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
@@ -1032,6 +1071,10 @@ describe("ModelPickerModal Component", () => {
     // Step 2: Executor - type custom model WITHOUT slash "custom-exec-v2"
     stdin.write("custom-exec-v2");
     await new Promise((r) => setTimeout(r, 40));
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 40));
 
@@ -1126,7 +1169,7 @@ describe("Live Mode Model Switching & Slash Commands", () => {
     await new Promise((r) => setTimeout(r, 60));
     instance.unmount();
 
-    expect(output).toContain("MODEL SELECTOR · Step 1/3");
+    expect(output).toContain("MODEL SELECTOR · Step 1: Choose Thinker");
   });
 
   it("emits system error when /model has invalid format for thinker or executor (SEC-001)", async () => {
@@ -1214,6 +1257,10 @@ describe("Live Mode Model Switching & Slash Commands", () => {
     await new Promise((r) => setTimeout(r, 50));
 
     // Select executor
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
 
@@ -1313,6 +1360,10 @@ describe("Iteration 21 Review Fixes (REV-001 through REV-005)", () => {
     await new Promise((r) => setTimeout(r, 50));
 
     // Step 2: select executor
+    stdin.write("\r");
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Step 3: judge — Enter accepts the seeded judge.
     stdin.write("\r");
     await new Promise((r) => setTimeout(r, 50));
 
