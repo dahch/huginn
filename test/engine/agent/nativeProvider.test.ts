@@ -52,10 +52,15 @@ describe("provider table", () => {
     expect(providerSpec("deepseek")!.keyless).toBeUndefined();
   });
 
-  it("discovers local models only from the keyless providers", () => {
-    // Asking a paid gateway what it serves on every `runtime list` would be a
-    // network call and a bill; only the local one is probed.
-    expect(discoverableProviders().map((spec) => spec.id)).toEqual(["ollama"]);
+  it("probes a provider only when it can answer", () => {
+    // Keyless (a local server) always; a keyed one only when its key is present,
+    // because asking a paid gateway what it serves without credentials is a request
+    // that cannot succeed. `commandcode` reads the key file a signed-in CLI wrote.
+    const ids = discoverableProviders({ OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" }).map(
+      (spec) => spec.id,
+    );
+    expect(ids).toContain("ollama");
+    for (const id of ids) expect(id).not.toBe("bedrock");
   });
 });
 
@@ -78,10 +83,13 @@ describe("model references", () => {
     expect(resolution).toEqual({ ok: true, model: "anthropic/claude-sonnet-4-6" });
   });
 
-  it("explains an unknown provider and names the declaration escape hatch", () => {
+  it("explains an unknown provider and names where to declare it", () => {
+    // Since ADR-79 the documented way is the `providers` block in the config file;
+    // the environment variable survives, but it is no longer the answer to give.
     const reason = explainModelReference("mygateway/some-model", {});
-    expect(reason).toContain("no \"mygateway\" provider");
-    expect(reason).toContain("HUGINN_NATIVE_PROVIDERS");
+    expect(reason).toContain('no "mygateway" provider');
+    expect(reason).toContain('"providers"');
+    expect(reason).toContain("baseUrl");
   });
 
   it("names the environment variable a missing key needs", () => {
@@ -165,7 +173,7 @@ describe("the catalog", () => {
   const emptyHome = mkdtempSync(join(tmpdir(), "huginn-nohome-"));
 
   it("lists only providers whose credentials exist, and never invents a model", () => {
-    const catalog = nativeCatalog({}, {}, emptyHome);
+    const catalog = nativeCatalog({}, { homeDir: emptyHome });
     const providers = new Set(catalog.models.map((model) => model.provider));
     expect(providers.has("anthropic")).toBe(false);
     expect(providers.has("deepseek")).toBe(false);
@@ -178,17 +186,16 @@ describe("the catalog", () => {
   });
 
   it("lists bedrock only when the AWS chain has an entry point", () => {
-    const catalog = nativeCatalog({ AWS_ACCESS_KEY_ID: "a", AWS_SECRET_ACCESS_KEY: "b" }, {}, emptyHome);
+    const catalog = nativeCatalog({ AWS_ACCESS_KEY_ID: "a", AWS_SECRET_ACCESS_KEY: "b" }, { homeDir: emptyHome });
     expect(catalog.models.some((model) => model.provider === "bedrock")).toBe(true);
   });
 
   it("lists a local server only when it answered the probe", () => {
-    const absent = nativeCatalog({ OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" }, {}, emptyHome);
+    const absent = nativeCatalog({ OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" }, { homeDir: emptyHome });
     expect(absent.models.some((model) => model.provider === "ollama")).toBe(false);
     const present = nativeCatalog(
       { OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" },
-      { ollama: ["pulled-model"] },
-      emptyHome,
+      { homeDir: emptyHome, discovered: { ollama: [{ id: "pulled-model" }] } },
     );
     expect(present.models.some((model) => model.provider === "ollama")).toBe(true);
   });
@@ -196,18 +203,21 @@ describe("the catalog", () => {
   it("never returns an empty catalog with no reason", () => {
     // "Empty" and "broken" must not look the same (ADR-27). Any catalog this
     // function returns either has entries or explains itself.
-    const catalog = nativeCatalog({}, {}, emptyHome);
+    const catalog = nativeCatalog({}, { homeDir: emptyHome });
     expect(catalog.models.length > 0 || typeof catalog.reason === "string").toBe(true);
   });
 
   it("includes a discovered model ahead of the static list", () => {
-    const catalog = nativeCatalog({ OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" }, { ollama: ["pulled-model"] }, emptyHome);
+    const catalog = nativeCatalog(
+      { OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" },
+      { homeDir: emptyHome, discovered: { ollama: [{ id: "pulled-model" }] } },
+    );
     const ollama = catalog.models.filter((model) => model.provider === "ollama").map((model) => model.id);
     expect(ollama[0]).toBe("ollama/pulled-model");
   });
 
   it("gives every entry an id, a name and a provider", () => {
-    const catalog = nativeCatalog({ DEEPSEEK_API_KEY: "k", ANTHROPIC_API_KEY: "k" }, {}, emptyHome);
+    const catalog = nativeCatalog({ DEEPSEEK_API_KEY: "k", ANTHROPIC_API_KEY: "k" }, { homeDir: emptyHome });
     expect(catalog.models.length).toBeGreaterThan(0);
     for (const model of catalog.models) {
       expect(model.id).toContain("/");

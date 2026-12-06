@@ -144,6 +144,25 @@ describe("huginn config set", () => {
     ).toBe("native");
   });
 
+  it("preserves a providers block written by hand (ADR-79)", async () => {
+    // The wizard does not write providers yet, but a round-trip through `config set`
+    // must not drop what the user declared: the native runtime depends on it.
+    const env = makeEnv();
+    const path = getProjectConfigPath(env.project);
+    mkdirSync(join(env.project, ".huginn"), { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({ providers: { acme: { baseUrl: "https://acme/v1", apiKeyEnv: "ACME_KEY" } } }),
+    );
+    await invoke(env, "set", { "--agent": "native" });
+    const onDisk = JSON.parse(readFileSync(path, "utf8")) as {
+      agent?: string;
+      providers?: Record<string, unknown>;
+    };
+    expect(onDisk.agent).toBe("native");
+    expect(onDisk.providers?.acme).toBeDefined();
+  });
+
   it("rejects an unknown --agent without writing anything", async () => {
     const env = makeEnv();
 

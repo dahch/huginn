@@ -24,6 +24,20 @@
 - **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
   tool budget. A malformed file stops the runtime with the parse error instead of running with fewer rules
   than were written.
+- **Providers are configurable (ADR-79), and discovery is the default.** The native runtime had a hardcoded
+  provider table: an OpenAI-compatible gateway could only be exported per shell, the catalog listed
+  the models this build knew by name rather than the ones the endpoint serves, and nothing captured
+  a model's context window. `providers` is now a config key (project and user, project wins) in the
+  OpenAI wire format by default, with `apiKeyEnv`/`apiKey`, `models`, `discoverModels`,
+  `contextWindow` and `contextWindowByModel`. For every provider that can answer, huginn asks
+  `GET /models` with the configured key and takes the answer as the catalog, reading the context
+  window from every field a real gateway sends (`context_length`, `max_model_len`,
+  `top_provider.context_length`, …). The resolved window reaches the SDK model as
+  `contextWindowLimit`, so the picker, `doctor` and the loop size the context to the same number
+  instead of the SDK's assumption. A malformed entry is reported with its path by `huginn doctor`
+  (new `providers` check) and in the error a run fails with, never silently dropped. Verified end
+  to end: a config-declared `acme` provider served a model with `context_length: 131072`, received
+  `Bearer sk-acme-test`, and completed a `lite` iteration through the real `CycleEngine`.
 - **`native` is selectable everywhere a runtime is.** ADR-77 taught the engine to run huginn's own
   loop; the surfaces around it still validated against the thirteen **provisioning** targets, so
   `/agent native` answered "Unknown agent target", the live picker (whose rows came from

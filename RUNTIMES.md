@@ -100,6 +100,52 @@ huginn runtime list --check       # `native` answers available when a provider i
 huginn run --agent native --executor ollama/qwen3-coder --profile lite
 ```
 
+### Configuring a provider
+
+The native runtime ships no provider of its own, so the provider table is data. Built-in presets
+cover `anthropic`, `openai`, `google`, `bedrock`, `deepseek`, `commandcode` and `ollama`; anything
+else is one entry in `.huginn/config.json` (or `~/.huginn/config.json`), OpenAI wire format by
+default:
+
+```json
+{
+  "agent": "native",
+  "thinker": "acme/acme-large",
+  "executor": "acme/acme-large",
+  "providers": {
+    "acme": {
+      "baseUrl": "https://gateway.internal/v1",
+      "format": "openai",
+      "apiKeyEnv": "ACME_KEY"
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `baseUrl` | required; `https` or `http`; no `/models` suffix |
+| `format` | `openai` (default), `anthropic`, `google`, `bedrock` |
+| `apiKeyEnv` | the variable that carries the key — the recommended shape |
+| `apiKey` | inline key, for a throwaway local gateway; prefer `apiKeyEnv` |
+| `label` | what `runtime list` and the picker show |
+| `models` | ids to offer when discovery is off or did not list them |
+| `discoverModels` | `false` disables `GET /models` for this provider |
+| `contextWindow` | a window to assume for its models when it reports none |
+| `contextWindowByModel` | per-model windows, overriding `contextWindow` |
+
+**Discovery is the default.** For every provider that can answer (keyless, or with a key present)
+huginn asks `GET {baseUrl}/models` with the configured key and takes its answer as the catalog,
+including the context window in every spelling a gateway is known to send (`context_length`,
+`max_model_len`, `max_input_tokens`, `top_provider.context_length`, …). The resolved window is
+passed to the model, so the picker, `doctor` and the loop agree on it. A model whose provider says
+nothing inherits `contextWindow`, then `contextWindowByModel`; with neither it reports no window
+rather than a guess.
+
+`huginn doctor` validates the block and names the failing path (`providers["gw"].baseUrl is
+required`); a provider that was never declared fails a run with the declaration shape in the
+message.
+
 Providers are `anthropic`, `openai`, `google`, `bedrock`, plus `deepseek`,
 `commandcode` and `ollama` as OpenAI-compatible endpoints. `commandcode` also
 reads a key `pi` already stored, so a signed-in machine needs no export:

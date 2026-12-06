@@ -6,7 +6,12 @@ import {
   type RuntimeSelection,
 } from "../../agents/integrator.js";
 import { isRuntimeSelection } from "./registry.js";
-import { discoverableProviders, discoveredModels, nativeCatalog } from "./native/provider.js";
+import {
+  discoverableProviders,
+  discoveredModels,
+  nativeCatalog,
+  type DiscoveredModel,
+} from "./native/provider.js";
 import type { Availability } from "./port.js";
 
 /**
@@ -95,14 +100,14 @@ export async function probeNativeAvailability(
   // Ask the keyless endpoints what they serve before deciding: a local server that
   // is running is a usable provider, and one that is not must not make `native`
   // look available (the catalog only lists what a probe reached, ADR-78).
-  const extra: Record<string, string[]> = {};
+  const discovered: Record<string, DiscoveredModel[]> = {};
   await Promise.all(
-    discoverableProviders().map(async (spec) => {
+    discoverableProviders(env).map(async (spec) => {
       const models = await discoveredModels(spec, env);
-      if (models) extra[spec.id] = models;
+      if (models) discovered[spec.id] = models;
     }),
   );
-  const catalog = nativeCatalog(env, extra);
+  const catalog = nativeCatalog(env, { discovered });
   if (catalog.models.length === 0) {
     return { ok: false, reason: catalog.reason ?? "no native provider is usable in this environment" };
   }

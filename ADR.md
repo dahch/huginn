@@ -2668,3 +2668,71 @@ avoids. They are ordered by how central the decision is to the design.
   - *Neutral*: `generic` remains a bridge and is still not selectable by name; `native` remains a
     runtime without a provisioning row, and `huginn setup` continues to enumerate exactly thirteen
     targets.
+
+## ADR-79: Providers are data, and discovery is the default
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: ADR-77 gave huginn its own agent loop, and left the provider table as a
+  hardcoded list of seven presets plus a `HUGINN_NATIVE_PROVIDERS` environment variable. Three
+  consequences followed, and each one was a wall between a user and their own endpoint: an
+  OpenAI-compatible gateway could not be **persisted** (only exported, per shell, forever); the
+  catalog listed the models this build happened to know by name rather than the ones the endpoint
+  actually serves; and nothing captured the model's **context window**, so the loop ran with the
+  SDK's assumed value while the endpoint might serve four times that — or a quarter of it. The
+  provider table was a guess about somebody else's deployment.
+- **Decision**:
+  1. **`providers` is a config key.** `.huginn/config.json` and `~/.huginn/config.json` accept
+     `{ "providers": { "<id>": { "baseUrl", "format", "apiKeyEnv"|"apiKey", "label", "models",
+     "discoverModels", "contextWindow", "contextWindowByModel" } } }`. Project wins a name
+     collision with the user config, and a configured provider wins a collision with a built-in
+     preset of the same id — the user's endpoint replaces the default rather than shadowing it.
+  2. **OpenAI is the default format**, because it is the one wire format that every gateway, local
+     server and reseller implements. `format` selects `openai`, `anthropic`, `google` or `bedrock`
+     when it is not. An entry with no key is treated as a local/private server, not as a mistake.
+  3. **Discovery is the default.** `GET {baseUrl}/models` with `Authorization: Bearer <key>` is
+     asked for every provider that can answer — keyless, or with a key present — and its answer is
+     the catalog. `discoverModels: false` turns it off for an endpoint with no such route, and a
+     declared `models` list fills in what discovery did not mention. Nothing is listed for a
+     provider that did not answer (ADR-78's rule, kept).
+  4. **Context windows are captured, not assumed.** The endpoint's own field is read in every
+     spelling a real gateway is known to send (`context_length`, `context_window`, `max_model_len`,
+     `max_input_tokens`, `top_provider.context_length`, `meta.n_ctx_train`, `limits.contextWindow`).
+     A model whose provider says nothing inherits the provider-wide `contextWindow`, then the
+     per-model `contextWindowByModel`; with neither, it reports **no** window rather than a guess.
+     The resolved number reaches the SDK model as `contextWindowLimit`, so the window the picker
+     shows, the window `doctor` reports and the window the loop sizes its context against are one
+     value.
+  5. **A malformed entry is reported, never dropped.** `providerConfigProblems()` names the path
+     (`providers["gw"].baseUrl is required`), `huginn doctor` prints the list as its own check, and
+     a model reference to a provider that was never declared fails with the declaration shape in
+     the message. A `providers` block that exists but cannot be parsed is worse than none: the user
+     believes an endpoint is configured.
+  6. **The environment escape hatches survive.** `HUGINN_NATIVE_PROVIDERS` + `<ID>_BASE_URL` still
+     work for a setup that predates this decision, and the key-file fallback
+     (`~/.pi/agent/auth.json`) is unchanged.
+- **Alternatives rejected**:
+  - *A config file per provider (a directory of them)* — one `providers` object is one read, one
+    validation pass and one precedence rule; a directory adds discovery order and permissions
+    questions for no gain at this size.
+  - *Only environment variables, as before* — that is what made the gateway unpersistable: a user
+    with three projects and two gateways had to export per shell, and `huginn doctor` could not
+    see any of it.
+  - *Trust a static model list and skip discovery* — the list is this build's memory of somebody
+    else's deployment; it went stale the day it was written, and serving it as availability is the
+    failure mode ADR-27 spent a revision removing.
+  - *Guess a context window when the provider is silent* — the guess becomes a truncation or an
+    overflow, and neither is visible from the outside; "the endpoint did not say" is a fact worth
+    reporting.
+- **Consequences**:
+  - *Positive*: any OpenAI-compatible endpoint is one config entry away, with its real models and
+    their real windows; the window is used, not just displayed; a typo is caught by `doctor`
+    instead of by the first turn; and `native` stops being a runtime that only knows the providers
+    huginn shipped with.
+  - *Negative*: a catalog now costs one HTTP request per usable provider (bounded at 1.5 s, and
+    skipped entirely for a provider with no key), which is why `discoverModels` exists; and the
+    config carries a `providers` block that the wizard does not write yet — a hand edit is the
+    documented path, with `doctor` as the check.
+  - *Neutral*: an inlined `apiKey` is supported because a throwaway local gateway should not need
+    an export line, but `apiKeyEnv` and the key file remain the recommended shapes and the docs say
+    so.

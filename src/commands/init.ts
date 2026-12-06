@@ -205,7 +205,7 @@ Flags:
   --project <path>              project root to configure (default: cwd)
   --home <path>                 home directory override (mainly for tests)
   --opencode-config-dir <path>  opencode config directory override
-  --agent <target>              pre-select the agent (${AGENT_TARGETS.join(", ")})
+  --agent <runtime>             pre-select the runtime (${runtimeSelectionList().join(", ")})
   --thinker <model>             pre-set the thinker model (default: ${DEFAULT_THINKER_MODEL})
   --executor <model>            pre-set the executor model (default: ${DEFAULT_EXECUTOR_MODEL})
   --yes                         accept every default without prompting

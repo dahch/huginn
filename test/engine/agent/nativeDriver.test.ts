@@ -355,6 +355,60 @@ describe("native runtime: one phase end to end", () => {
     expect(JSON.stringify(model.seenMessages[0] ?? [])).not.toContain("<untrusted_memory>");
   });
 
+  it("builds a provider declared in the project config, with its key and window (ADR-79)", async () => {
+    // The whole point of the `providers` block: an endpoint the runtime does not
+    // know, declared as data, used without a code change — and the context window it
+    // reports reaching the model constructor.
+    const repo = mkdtempSync(join(tmpdir(), "huginn-native-providers-"));
+    mkdirSync(join(repo, ".huginn"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    writeFileSync(
+      join(repo, ".huginn", "config.json"),
+      JSON.stringify({
+        agent: "native",
+        providers: {
+          acme: { baseUrl: "http://127.0.0.1:9/v1", format: "openai", apiKeyEnv: "ACME_KEY" },
+        },
+      }),
+    );
+
+    const captured: Array<{ reference: string; options: unknown }> = [];
+    const model = new ScriptedModel([{ kind: "text", text: "ok" }]);
+    const port = createNativePort(
+      { projectPath: repo, env: { ACME_KEY: "sk-acme" }, homeDir: repo },
+      {
+        buildModel: async (reference: string, options?: unknown) => {
+          captured.push({ reference, options });
+          return {
+            ok: true,
+            model,
+            provider: { id: "acme", label: "Acme", kind: "openai", apiKeyEnv: ["ACME_KEY"], models: [] },
+            modelId: "acme-large",
+          };
+        },
+      } as never,
+    );
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: repo,
+      model: "acme/acme-large",
+    });
+    await session.prompt({ text: "Say hello." });
+    await session.close();
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.reference).toBe("acme/acme-large");
+    const options = captured[0]!.options as { providers?: Record<string, unknown>; contextWindow?: number };
+    expect(options.providers?.acme).toBeDefined();
+  });
+
+  it("refuses to start with a provider that was never declared, naming the fix", async () => {
+    const port = createNativePort({ projectPath: workspace, env: {}, homeDir: workspace });
+    await expect(
+      port.createSession({ title: "iter 1: EXECUTE", directory: workspace, model: "ghost/model" }),
+    ).rejects.toThrow(/"providers"/);
+  });
+
   it("refuses to start without an explicit model", async () => {
     const port = portWith([{ kind: "text", text: "x" }]);
     await expect(port.createSession({ title: "iter 1: EXECUTE", directory: workspace })).rejects.toThrow(

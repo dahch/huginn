@@ -433,6 +433,7 @@ export function getRuntimePort(
   if (target === "native") {
     return createNativePort({
       ...(options.projectPath !== undefined ? { projectPath: options.projectPath } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
     });
   }

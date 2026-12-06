@@ -26,7 +26,7 @@ import {
   resolveAgent,
 } from "../engine/agent/registry.js";
 import { NATIVE_RUNTIME_ID, runtimeLabel } from "../engine/agent/selection.js";
-import { nativeCatalog } from "../engine/agent/native/provider.js";
+import { nativeCatalog, providerConfigProblems } from "../engine/agent/native/provider.js";
 
 export interface DoctorCheck {
   id: string;
@@ -174,6 +174,51 @@ function opencodeCheck(): DoctorCheck {
 }
 
 /**
+ * What is wrong with the `providers` block, if anything (ADR-79).
+ *
+ * A provider the driver cannot parse is worse than a missing one: the user wrote an
+ * endpoint, believes it is configured, and `doctor` is the place to say otherwise
+ * before a run fails at the first turn.
+ */
+function providerConfigCheck(
+  projectPath: string,
+  homeDir: string,
+): DoctorCheck {
+  const layers = loadConfigLayers(projectPath, homeDir);
+  const merged = {
+    ...(layers.user.providers as Record<string, unknown> | undefined),
+    ...(layers.project.providers as Record<string, unknown> | undefined),
+  };
+  if (Object.keys(merged).length === 0) {
+    return {
+      id: "providers",
+      label: "providers",
+      status: "ok",
+      detail: "no declared providers (the native runtime uses its built-in presets and the environment)",
+      critical: false,
+    };
+  }
+  const problems = providerConfigProblems(merged);
+  if (problems.length > 0) {
+    return {
+      id: "providers",
+      label: "providers",
+      status: "fail",
+      detail: problems.join("; "),
+      critical: false,
+    };
+  }
+  const ids = Object.keys(merged).sort();
+  return {
+    id: "providers",
+    label: "providers",
+    status: "ok",
+    detail: `${ids.length} declared: ${ids.join(", ")}`,
+    critical: false,
+  };
+}
+
+/**
  * The runtime the project is actually configured to use (ADR-78).
  *
  * `doctor` used to answer a fixed question — "is the opencode CLI installed?" — which
@@ -208,7 +253,7 @@ function configuredRuntimeCheck(
       ? (() => {
           // The key file lives under the home this run was given, not the real one:
           // `doctor --home` is how a test (and a fresh machine) describes a world.
-          const catalog = nativeCatalog(env, {}, homeDir);
+          const catalog = nativeCatalog(env, { homeDir });
           return catalog.models.length > 0
             ? { ok: true as const, detail: `${catalog.models.length} model(s) across the configured providers` }
             : { ok: false as const, detail: catalog.reason ?? "no provider has credentials" };
@@ -368,6 +413,7 @@ export function runDoctorChecks(opts: DoctorOptions): DoctorReport {
     // The configured selection first: a warning about a CLI the project does not
     // use is noise, and a native project has no CLI to warn about (ADR-78).
     configuredRuntimeCheck(projectPath, homeDir, opts.env ?? process.env),
+    providerConfigCheck(projectPath, homeDir),
     opencodeCheck(),
     integrationCheck(base),
     muninnCheck(projectPath, dbPath),

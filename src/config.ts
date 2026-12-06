@@ -72,6 +72,16 @@ export interface UserConfig {
   commit?: "agent" | "deterministic";
   /** `false` disables running the plan's `Verification:` commands. */
   verify?: boolean;
+  /**
+   * Provider definitions for the native runtime, keyed by provider id.
+   *
+   * The native runtime ships no provider of its own, so this is the block that
+   * makes "any OpenAI-compatible endpoint" true without a code change:
+   * `{ "providers": { "mygateway": { "baseUrl": "https://…/v1", "apiKeyEnv": "MY_KEY" } } }`.
+   * Typed loosely here and validated by `providerConfigProblems()` where it is used,
+   * so a bad entry is reported with a path instead of silently dropped.
+   */
+  providers?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -246,6 +256,11 @@ function sanitizeConfig(value: unknown, path: string): UserConfig {
         console.warn(
           `[huginn] config ${path}: "profile" must be one of [${PROFILE_NAMES.join(", ")}]; ignoring (using "${DEFAULT_PROFILE}")`,
         );
+    } else if (key === "providers") {
+      // Validated by the native runtime, which is the only consumer; the config
+      // reader keeps the object verbatim so a warning can name the exact field.
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) out.providers = raw as Record<string, unknown>;
+      else console.warn(`[huginn] config ${path}: "providers" must be an object keyed by provider id; ignoring`);
     } else if (key === "commit") {
       if (raw === "agent" || raw === "deterministic") out.commit = raw;
       else

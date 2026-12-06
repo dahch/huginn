@@ -11,20 +11,27 @@ import { resolveDatabasePath } from "@dahch/muninn";
 import { InterventionHandler, InterventionActions } from "@strands-agents/sdk";
 import type { BeforeToolCallEvent } from "@strands-agents/sdk";
 import { z } from "zod";
+import { homedir } from "node:os";
 import { readPolicyFile } from "../native/fs";
 import { policyRuleNames } from "../../policy";
 import { NativeToolset, type RecordedToolCall } from "../native/tools";
 import {
   apiKeyFrom,
   baseUrlFor,
+  contextWindowFor,
   discoverableProviders,
   discoveredModels,
+  explainModelReference,
   nativeCatalog,
+  normalizeProviderConfig,
   resolveModelReference,
   resolveProvider,
   splitModelReference,
+  type DiscoveredModel,
+  type ProviderConfigMap,
   type ProviderSpec,
 } from "../native/provider";
+import { loadConfigLayers } from "../../../config.js";
 import { buildMemoryBlock, normalizeStructuredVerdict, STRUCTURED_VERDICT_INSTRUCTION } from "../../verdict";
 import type { PhaseName } from "../../types";
 
@@ -76,6 +83,31 @@ const CAPABILITIES: RuntimeCapabilities = {
   filesystemIsolation: "worktree",
 };
 
+/**
+ * Read the `providers` block from the project and user config.
+ *
+ * Project wins a name collision with the user config, exactly like every other
+ * layered key. A config that cannot be read is an empty map: the driver reports a
+ * missing provider when a model reference needs one, which is a better place to
+ * fail than at startup for a file the user edits for other reasons.
+ */
+function loadConfiguredProviders(
+  projectPath: string | undefined,
+  homeDir: string,
+): ProviderConfigMap | undefined {
+  if (!projectPath) return undefined;
+  try {
+    const layers = loadConfigLayers(projectPath, homeDir);
+    const merged = normalizeProviderConfig({
+      ...(layers.user.providers as Record<string, unknown> | undefined),
+      ...(layers.project.providers as Record<string, unknown> | undefined),
+    });
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** What the driver needs from its environment to run one phase. */
 export interface NativeRuntimeOptions {
   readonly projectPath?: string;
@@ -94,6 +126,16 @@ export interface NativeRuntimeOptions {
    * did not choose.
    */
   readonly defaultModel?: string;
+  /**
+   * Providers declared in `.huginn/config.json`, merged over the built-in presets.
+   *
+   * The native runtime ships no provider of its own, so this is how a user adds an
+   * OpenAI-compatible gateway, a local server or an internal endpoint: data, not a
+   * code change (see `provider.ts`). Omitted means "read the config file".
+   */
+  readonly providers?: ProviderConfigMap;
+  /** Home directory used for key files and the config lookup. */
+  readonly homeDir?: string;
 }
 
 /** A live session over one SDK `Agent`. */
@@ -118,16 +160,21 @@ interface NativeSessionState {
 export async function buildModel(
   reference: string,
   env: Record<string, string | undefined> = process.env,
+  options: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number } = {},
 ): Promise<{ ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }> {
   const resolution = resolveModelReference(reference, env);
   if (!resolution.ok) return { ok: false, reason: resolution.reason };
   const parts = splitModelReference(reference)!;
-  const provider = resolveProvider(parts.provider, env);
+  const provider = resolveProvider(parts.provider, env, options.providers);
   if (!provider) {
-    return { ok: false, reason: `no provider for "${parts.provider}"` };
+    return { ok: false, reason: explainModelReference(reference, env, options.homeDir, options.providers) };
   }
-  const apiKey = apiKeyFrom(provider, env);
+  const apiKey = apiKeyFrom(provider, env, options.homeDir);
   const baseURL = baseUrlFor(provider, env);
+  // A context window the provider reported (or declared) is passed to the SDK, so
+  // its context manager sizes the window instead of assuming a default: the
+  // difference between keeping a 128k prompt and truncating it to 40k.
+  const window = options.contextWindow;
 
   switch (provider.kind) {
     case "anthropic": {
@@ -136,7 +183,11 @@ export async function buildModel(
         ok: true,
         provider,
         modelId: parts.model,
-        model: new AnthropicModel({ modelId: parts.model, ...(apiKey ? { apiKey } : {}) }),
+        model: new AnthropicModel({
+          modelId: parts.model,
+          ...(apiKey ? { apiKey } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
+        }),
       };
     }
     case "openai": {
@@ -153,6 +204,7 @@ export async function buildModel(
           modelId: parts.model,
           ...(apiKey ? { apiKey } : { apiKey: "not-needed" }),
           ...(baseURL ? { clientConfig: { baseURL } } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
         }),
       };
     }
@@ -162,7 +214,11 @@ export async function buildModel(
         ok: true,
         provider,
         modelId: parts.model,
-        model: new GoogleModel({ modelId: parts.model, ...(apiKey ? { apiKey } : {}) }),
+        model: new GoogleModel({
+          modelId: parts.model,
+          ...(apiKey ? { apiKey } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
+        }),
       };
     }
     case "bedrock": {
@@ -171,7 +227,7 @@ export async function buildModel(
         ok: true,
         provider,
         modelId: parts.model,
-        model: new BedrockModel({ modelId: parts.model }),
+        model: new BedrockModel({ modelId: parts.model, ...(window ? { contextWindowLimit: window } : {}) }),
       };
     }
   }
@@ -317,7 +373,10 @@ export function createNativePort(
   options: NativeRuntimeOptions = {},
   deps: {
     /** Test seam: build the model without touching a provider. */
-    buildModel?: (reference: string) => Promise<
+    buildModel?: (
+      reference: string,
+      options?: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number },
+    ) => Promise<
       { ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }
     >;
     /** Test seam: the SDK module, so a fake `Agent` can be injected. */
@@ -325,7 +384,28 @@ export function createNativePort(
   } = {},
 ): RuntimePort {
   const env = options.env ?? process.env;
-  const build = deps.buildModel ?? ((reference: string) => buildModel(reference, env));
+  const homeDir = options.homeDir ?? homedir();
+  const providers = options.providers ?? loadConfiguredProviders(options.projectPath, homeDir);
+  /**
+   * Build a model for one prompt.
+   *
+   * The context window is resolved from the same catalog the picker and `doctor`
+   * read, so the window the UI reports and the window the loop uses cannot disagree
+   * — which is the whole point of capturing it from the endpoint.
+   */
+  const build =
+    deps.buildModel ??
+    ((reference: string) => {
+      const contextWindow = contextWindowFor(reference, env, {
+        ...(providers ? { config: providers } : {}),
+        homeDir,
+      });
+      return buildModel(reference, env, {
+        ...(providers ? { providers } : {}),
+        homeDir,
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      });
+    });
 
   return {
     id: "native",
@@ -355,13 +435,13 @@ export function createNativePort(
       // Ask the local endpoints what they serve, then fall back to the static
       // table. A slow or missing server contributes nothing and never blocks the
       // command: `discoveredModels` bounds itself.
-      const extra: Record<string, string[]> = {};
-      const probes = discoverableProviders().map(async (spec) => {
-        const models = await discoveredModels(spec, env);
-        if (models) extra[spec.id] = models;
+      const discovered: Record<string, DiscoveredModel[]> = {};
+      const probes = discoverableProviders(env, providers).map(async (spec) => {
+        const models = await discoveredModels(spec, env, { homeDir });
+        if (models) discovered[spec.id] = models;
       });
       await Promise.all(probes);
-      return nativeCatalog(env, extra);
+      return nativeCatalog(env, { discovered, homeDir, ...(providers ? { config: providers } : {}) });
     },
 
     resolveModel(reference: string) {
@@ -386,7 +466,10 @@ export function createNativePort(
           'the native runtime needs an explicit model: pass --thinker/--executor (for example "ollama/llama3.3") or set one in the config',
         );
       }
-      const built = await build(reference);
+      const built = await build(reference, {
+        ...(providers ? { providers } : {}),
+        homeDir,
+      });
       if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
 
       const { Agent } = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");

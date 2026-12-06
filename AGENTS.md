@@ -296,6 +296,16 @@ surface — `run`, `live`, `init`, `config set`, `/agent`, the picker, `switchRu
 surface that validates a runtime against `AGENT_TARGETS` is a defect: that is exactly how
 `/agent native` came to answer "unknown agent target" while the engine could already run it.
 
+**Providers are data (ADR-79).** The native runtime ships no provider, so the table lives in
+`.huginn/config.json` under `providers` (project wins over user) and in
+`src/engine/agent/native/provider.ts`, which is the only module allowed to answer "which models can
+this build construct": `allProviders`, `discoverableProviders`, `discoveredModels`,
+`nativeCatalog`, `providerConfigProblems`. Discovery (`GET {baseUrl}/models`) is the default and the
+context window it reports reaches the SDK as `contextWindowLimit`, so the window the picker shows
+and the window the loop uses are one value. A configured provider is never dropped silently: a
+malformed entry is a `doctor` failure naming its path, and a reference to an undeclared provider
+fails with the declaration shape in the message.
+
 `src/engine/agent/port.ts` is the driver-neutral contract the cycle is moving onto: a `RuntimeId`
 (defined in `src/agents/integrator.ts` next to the provisioning targets), a `RuntimeCapabilities`
 record, `isAvailable()`, `listModels()`, `resolveModel()` and `createSession()` →

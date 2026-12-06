@@ -5,6 +5,14 @@ export interface ModelInfo {
   name: string;
   provider: string;
   description?: string;
+  /**
+   * The model's context window in tokens, when the provider reported one.
+   *
+   * Absent means "the endpoint did not say", which is different from "no limit":
+   * a runtime that knows the window can size its context management, and one that
+   * guesses would truncate a prompt nobody asked it to truncate.
+   */
+  contextWindow?: number;
 }
 
 /**
