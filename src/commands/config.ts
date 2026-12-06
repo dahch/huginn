@@ -130,6 +130,29 @@ export async function handleConfigCommand(
         ? `  agent    = ${chalk.cyan(persistedAgent)}  (source: ${agentSource})`
         : `  agent    = ${chalk.cyan("auto")}  (detected from PATH at launch)`,
     );
+    // Declared providers are part of the runtime story, and they live only in the
+    // config files, so this is where a user finds out they are configured at all
+    // (ADR-79). The keys are never printed: only the ids and the endpoint.
+    const providers = {
+      ...((layers.user.providers as Record<string, unknown> | undefined) ?? {}),
+      ...((layers.project.providers as Record<string, unknown> | undefined) ?? {}),
+    };
+    const providerIds = Object.keys(providers).sort();
+    if (providerIds.length > 0) {
+      console.log(chalk.bold("[huginn] providers"));
+      for (const id of providerIds) {
+        const entry = providers[id];
+        const baseUrl =
+          entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).baseUrl === "string"
+            ? String((entry as Record<string, unknown>).baseUrl)
+            : "(no baseUrl)";
+        const format =
+          entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).format === "string"
+            ? String((entry as Record<string, unknown>).format)
+            : "openai";
+        console.log(`  ${id.padEnd(8)} = ${chalk.cyan(format)} at ${baseUrl}`);
+      }
+    }
     console.log(chalk.bold("[huginn] config files"));
     console.log(`  project: ${getProjectConfigPath(projectPath)}`);
     console.log(`  user:    ${getUserConfigPath(homeDir)}`);

@@ -144,6 +144,29 @@ describe("huginn config set", () => {
     ).toBe("native");
   });
 
+  it("shows declared providers without printing their secrets", async () => {
+    const env = makeEnv();
+    const path = getProjectConfigPath(env.project);
+    mkdirSync(join(env.project, ".huginn"), { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        agent: "native",
+        providers: {
+          acme: { baseUrl: "https://acme.internal/v1", format: "openai", apiKeyEnv: "ACME_KEY" },
+          local: { baseUrl: "http://127.0.0.1:8080/v1", apiKey: "sk-should-never-print" },
+        },
+      }),
+    );
+    const output = await invoke(env, "show");
+    expect(output).toContain("providers");
+    expect(output).toContain("acme");
+    expect(output).toContain("https://acme.internal/v1");
+    expect(output).toContain("local");
+    // The key is a secret: `show` names the endpoint, never the credential.
+    expect(output).not.toContain("sk-should-never-print");
+  });
+
   it("preserves a providers block written by hand (ADR-79)", async () => {
     // The wizard does not write providers yet, but a round-trip through `config set`
     // must not drop what the user declared: the native runtime depends on it.

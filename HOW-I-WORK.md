@@ -141,7 +141,7 @@ The first three are tests in this repository. The fourth is what `DECISION-2026-
 ## The appendix
 
 - [README.md](README.md) — what it is, what it costs, five minutes to try it.
-- [ADR.md](ADR.md) — 76 decisions with the alternatives that were rejected: profiles
+- [ADR.md](ADR.md) — 79 decisions with the alternatives that were rejected: profiles
   ([ADR-35](ADR.md)), resumption of an interrupted iteration ([ADR-56](ADR.md)), Muninn as the context
   engine ([ADR-58](ADR.md)), deterministic gates and an on-demand judge ([ADR-59](ADR.md)), promotion
   recovery ([ADR-62](ADR.md)) and the console's measured alphabet ([ADR-72](ADR.md), [ADR-76](ADR.md)).

@@ -18,7 +18,7 @@ import type { PhaseName } from "./types";
  */
 
 /** Tools whose effect is a write to a path in the workspace. */
-export const PATH_WRITE_TOOLS = ["write_file", "edit_file", "apply_patch"] as const;
+export const PATH_WRITE_TOOLS = ["write_file", "edit_file"] as const;
 
 /** The tool that runs shell commands. */
 export const SHELL_TOOL = "run_command" as const;

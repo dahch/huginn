@@ -173,7 +173,7 @@ Commands:
 Model resolution (run/live):
   Models are resolved in strict precedence order, first non-empty value wins:
     1. CLI flag          --thinker <m> / --executor <m>
-    2. project config    <project>/.huginn/config.json  ({ "thinker", "executor" })
+    2. project config    <project>/.huginn/config.json  ({ "thinker", "executor", "agent", "providers" })
     3. user config       ~/.huginn/config.json
     4. environment       HUGINN_THINKER_MODEL / HUGINN_EXECUTOR_MODEL
     5. defaults          thinker: anthropic/claude-opus-4-5

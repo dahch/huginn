@@ -29,4 +29,9 @@ canonical `SPEC.md` ones.
 | `src/state/liveSession.ts` | REQ-44, REQ-53 |
 | `src/engine/gitRepo.ts` | REQ-39 |
 | `src/engine/agent/` | REQ-22, REQ-27, REQ-32, REQ-33, REQ-43, REQ-58, REQ-67, REQ-78 |
+| `src/engine/agent/selection.ts` | ADR-78: the selectable-runtime list and availability probe (`native` + targets) |
+| `src/engine/agent/drivers/native.ts`, `src/engine/agent/native/` | ADR-77: huginn's own loop, its toolset, byte-bounded fs helpers, and the provider table |
+| `src/engine/policy.ts` | ADR-77: the tool-call policy (containment, read-only phases, command denylist, budget) |
+| `src/engine/verdict.ts` | ADR-77: structured verdicts and the Muninn memory hook |
+| `src/engine/agent/native/provider.ts` | ADR-79: configured providers, model discovery, context-window capture |
 | `src/update.ts` | background version check (no numbered requirement) |

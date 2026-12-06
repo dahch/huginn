@@ -269,10 +269,11 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
 
 ### The runtime port
 
-> **The support contract lives in [RUNTIMES.md](RUNTIMES.md).** Only the six SDK-backed runtimes
-> (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`) execute cycles; the `generic` bridge is deprecated and
-> promises nothing. A capability table is a claim, so `scripts/probe-runtimes.ts --prompt` reproduces
-> the per-agent evidence (and `huginn runtime list --check` prints the declarations).
+> **The support contract lives in [RUNTIMES.md](RUNTIMES.md).** Seven runtimes execute cycles:
+> `native` (huginn's own loop, ADR-77) plus the six guests (`pi`, `codex`, `claude`, `opencode`,
+> `qwen`, `kimi`); the `generic` bridge is deprecated and promises nothing. A capability table is a
+> claim, so `scripts/probe-runtimes.ts --prompt` reproduces the per-runtime evidence (and
+> `huginn runtime list --check` prints the declarations).
 
 **`native` is the one runtime huginn owns (ADR-77).** It is not a provisioning target — there is no CLI to
 install and no MCP file to write — so it lives in `RUNTIME_IDS` and in `RuntimeSelection` (the union a user

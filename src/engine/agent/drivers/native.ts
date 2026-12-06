@@ -321,7 +321,7 @@ class NativePermissionIntervention extends InterventionHandler {
 }
 
 /** The tools `--permissions ask|deny` governs. */
-const WRITE_OR_EXEC_TOOLS = new Set(["write_file", "edit_file", "apply_patch", "run_command"]);
+const WRITE_OR_EXEC_TOOLS = new Set(["write_file", "edit_file", "run_command"]);
 
 /** A bounded, safe summary of a tool call's arguments, for the permission prompt. */
 function permissionDetail(input: unknown): string {

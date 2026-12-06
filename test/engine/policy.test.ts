@@ -233,9 +233,12 @@ describe("policy: tool set and budget", () => {
     expect(denyOf("delete_everything", {}, { workspaceRoot: workspace }).code).toBe("unknown-tool");
   });
 
-  it("declares exactly the seven tools the driver registers", () => {
+  it("declares exactly the six tools the driver registers", () => {
+    // The policy may not name a tool nobody implements: that surface would be
+    // enforced against a call that can never arrive, and the docs would have to
+    // describe a tool the agent does not have.
     expect([...NATIVE_TOOL_NAMES].sort()).toEqual(
-      ["edit_file", "list_dir", "read_file", "run_command", "search_files", "write_file", "apply_patch"].sort(),
+      ["edit_file", "list_dir", "read_file", "run_command", "search_files", "write_file"].sort(),
     );
   });
 
