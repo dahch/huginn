@@ -505,7 +505,7 @@ const MODAL_CASES: ModalCase[] = [
   },
   {
     surface: "ModelPickerModal",
-    title: "MODEL SELECTOR · Step 1/3: Choose Thinker (Architect & Fixes)",
+    title: "MODEL SELECTOR · Step 1: Choose Thinker (Orchestrator)",
     element: ({ React, ModelPickerModal }) =>
       React.createElement(ModelPickerModal, {
         runtime: modalRuntime(),

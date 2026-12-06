@@ -27,6 +27,7 @@ import {
 } from "../engine/agent/registry.js";
 import { NATIVE_RUNTIME_ID, runtimeLabel } from "../engine/agent/selection.js";
 import { nativeCatalog, providerConfigProblems } from "../engine/agent/native/provider.js";
+import { roleAgentProblems } from "../engine/roles.js";
 
 export interface DoctorCheck {
   id: string;
@@ -198,7 +199,15 @@ function providerConfigCheck(
       critical: false,
     };
   }
-  const problems = providerConfigProblems(merged);
+  const problems = [
+    ...providerConfigProblems(merged),
+    // The per-role runtime table (ADR-80): a role pointing at a runtime that does
+    // not exist is the typo that only shows up as a refused run otherwise.
+    ...roleAgentProblems({
+      ...(layers.user.agents as Record<string, unknown> | undefined),
+      ...(layers.project.agents as Record<string, unknown> | undefined),
+    }).map((problem) => problem.replace(/^agents\./, "roles: agents.")),
+  ];
   if (problems.length > 0) {
     return {
       id: "providers",

@@ -39,7 +39,7 @@ export interface RunStats {
   projectPath: string;
   /** False when there is no state.json at all (a project never run here). */
   hasState: boolean;
-  models: { thinker: string; executor: string } | null;
+  models: { thinker: string; executor: string; judge: string } | null;
   mode: string | null;
   startedAt: string | null;
   updatedAt: string | null;
@@ -202,6 +202,11 @@ export function readRunStats(projectPath: string): RunStats {
     ? {
         thinker: sanitizeTerminalText(asString(state.models.thinker) ?? ""),
         executor: sanitizeTerminalText(asString(state.models.executor) ?? ""),
+        // A state file written before the role existed has no judge; report the
+        // effective one (the executor) rather than an empty cell.
+        judge: sanitizeTerminalText(
+          asString(state.models.judge) ?? asString(state.models.executor) ?? "",
+        ),
       }
     : null;
   const usage = isRecord(state.usage)
@@ -266,7 +271,7 @@ export function formatRunStats(stats: RunStats): string[] {
   );
 
   lines.push(
-    `  models      thinker ${chalk.magenta(stats.models?.thinker || "—")} · executor ${chalk.blueBright(stats.models?.executor || "—")}`,
+    `  models      thinker ${chalk.magenta(stats.models?.thinker || "—")} · executor ${chalk.blueBright(stats.models?.executor || "—")} · judge ${chalk.green(stats.models?.judge || "—")}`,
   );
   lines.push(
     `  run         ${stats.mode ?? "—"} · ${stats.durationMs === null ? "duration n/a" : formatDurationTerse(stats.durationMs)} · ${stats.aborted ? chalk.yellow("aborted") : stats.finishedAt ? "finished" : chalk.yellow("open")}`,

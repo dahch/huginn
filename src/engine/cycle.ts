@@ -1,8 +1,9 @@
 import type { OpencodeClient } from "@opencode-ai/sdk";
-import { join, relative } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join, relative } from "node:path";
 import type { RunConfig } from "../config";
 import type { Iteration } from "../plan/types";
-import { resolveModels, formatModel, type Models } from "./modelRouter";
+import { resolveModels, formatModel, type Models, type RoleName } from "./modelRouter";
 import {
   specAudit,
   execute,
@@ -24,7 +25,20 @@ import {
   type PhaseContext,
   type Remediation,
 } from "./phases";
-import { parseValidateStepVerdict, parseSpecAuditVerdict, parseAuditGateVerdict, judgePhase } from "./gate";
+import { extractJson, parseValidateStepVerdict, parseSpecAuditVerdict, parseAuditGateVerdict, judgePhase } from "./gate";
+import { hasCorrectionPlan, type CorrectionPlan } from "./correctionPlan";
+import { collectJudgeEvidence, formatJudgeEvidence } from "./judgeContext";
+import { resolveRoleAgents } from "./roles";
+import { planStages } from "./phaseGraph";
+import {
+  applyOrchestration,
+  describeOrchestration,
+  orchestrationPrompt,
+  parseOrchestrationAnswer,
+  stagesFor,
+  staticPlan,
+  type StagePlan,
+} from "./orchestrator";
 import { profilePreamble, profileSpec, validateProfilePhases, type ProfileName } from "./profiles";
 import { buildIterationReceipt, treeHash, writeIterationReceipt } from "./receipts";
 import type { Verdict, PhaseName, PhaseResult, DecisionRequest, DecisionChoice } from "./types";
@@ -43,6 +57,7 @@ import {
   writeReport,
   renderProgressMarkdown,
   computePlanHash,
+  reportsDir,
 } from "../state/store";
 import type { HarnessState, HistoryEntry, PromotionRecord, ResumeCursor } from "../state/schema";
 import { WorktreeManager, sandboxBranch, sandboxPath, integrationBase, type Sandbox, type PromoteResult } from "./worktree";
@@ -54,6 +69,7 @@ import { resolveDatabasePath } from "@dahch/muninn";
 import { buildReceiptTools } from "./receipts";
 import type { RuntimePort, RuntimeSession, RuntimeToolCall } from "./agent/port.js";
 import { asRuntimePort } from "./agent/legacy-bridge.js";
+import { getEnginePort } from "./agent/registry.js";
 import {
   diffWorld,
   snapshotWorld,
@@ -100,6 +116,15 @@ type GatedPhaseResult = PhaseResult & {
    * exact blocking items instead of re-deriving them from prose.
    */
   actionItems?: string[];
+  /**
+   * The judge's structured correction plan (ADR-80).
+   *
+   * `actionItems` is the flat view the prompts have always consumed; the plan is
+   * the judge *deciding* per item what to change, where and how to prove it, and
+   * it is what the executor follows literally. Absent when the judge produced no
+   * parseable plan, in which case the prose path is unchanged.
+   */
+  correctionPlan?: CorrectionPlan;
 };
 
 interface PipelineStep {
@@ -109,6 +134,14 @@ interface PipelineStep {
   fixPhase: PhaseName | null;
   fixLabel: string;
   blocking: boolean;
+  /**
+   * Which role runs this step (ADR-80). The step declares it rather than the
+   * engine guessing from the phase name, so a profile that adds a phase cannot
+   * silently get the wrong model: `REVIEW` and `SECURE_CHECK` are judgments and
+   * belong to the judge, everything that writes belongs to the executor, and
+   * attribution the engine computes itself has no role at all.
+   */
+  role?: RoleName | "none";
   /**
    * Auditor phases must not mutate the repository (REV-001). Enforced at
    * runtime by comparing a working-tree hash before and after the step, so the
@@ -234,15 +267,19 @@ export function specAuditNeeded(input: SpecAuditDecisionInput): {
  * first, then the gate) — without touching the engine.
  */
 const STEP_BY_PHASE: Partial<Record<PhaseName, PipelineStep>> = {
-  SPEC_AUDIT: { phase: "SPEC_AUDIT", fn: specAudit, gate: "spec-audit", fixPhase: "FIX_SPEC", fixLabel: "spec audit", blocking: true, readOnly: true },
-  EXECUTE: { phase: "EXECUTE", fn: execute, gate: "none", fixPhase: null, fixLabel: "", blocking: false },
-  VALIDATE_STEP: { phase: "VALIDATE_STEP", fn: validateStep, gate: "validate-step", fixPhase: "FIX_VALIDATE", fixLabel: "validation gate", blocking: true, readOnly: true },
-  TEST_MODULE: { phase: "TEST_MODULE", fn: testModule, gate: "audit-status", fixPhase: "FIX_TEST", fixLabel: "test failures", blocking: true },
-  VERIFY: { phase: "VERIFY", fn: verifyIteration, gate: "none", fixPhase: "FIX_VERIFY", fixLabel: "verification", blocking: true },
-  SECURE_CHECK: { phase: "SECURE_CHECK", fn: secureCheck, gate: "audit-status", fixPhase: "FIX_SECURITY", fixLabel: "security audit", blocking: true, readOnly: true },
-  REVIEW: { phase: "REVIEW", fn: review, gate: "audit-status", fixPhase: "FIX_REVIEW", fixLabel: "code review", blocking: true, readOnly: true },
-  DOC_SYNC: { phase: "DOC_SYNC", fn: docSync, gate: "none", fixPhase: null, fixLabel: "", blocking: false },
-  COMMIT_ALL: { phase: "COMMIT_ALL", fn: commitAll, gate: "none", fixPhase: null, fixLabel: "", blocking: false },
+  // `SPEC_AUDIT` keeps running on the executor (ADR-80): it reads the documents,
+  // not the increment, so it is not the code judgment the judge role exists for.
+  SPEC_AUDIT: { phase: "SPEC_AUDIT", fn: specAudit, gate: "spec-audit", fixPhase: "FIX_SPEC", fixLabel: "spec audit", blocking: true, readOnly: true, role: "executor" },
+  EXECUTE: { phase: "EXECUTE", fn: execute, gate: "none", fixPhase: null, fixLabel: "", blocking: false, role: "executor" },
+  VALIDATE_STEP: { phase: "VALIDATE_STEP", fn: validateStep, gate: "validate-step", fixPhase: "FIX_VALIDATE", fixLabel: "validation gate", blocking: true, readOnly: true, role: "executor" },
+  TEST_MODULE: { phase: "TEST_MODULE", fn: testModule, gate: "audit-status", fixPhase: "FIX_TEST", fixLabel: "test failures", blocking: true, role: "executor" },
+  // No role: `VERIFY` runs the plan's own commands and never prompts a model.
+  VERIFY: { phase: "VERIFY", fn: verifyIteration, gate: "none", fixPhase: "FIX_VERIFY", fixLabel: "verification", blocking: true, role: "none" },
+  // The two audits judge the increment; they are what the judge role is for.
+  SECURE_CHECK: { phase: "SECURE_CHECK", fn: secureCheck, gate: "audit-status", fixPhase: "FIX_SECURITY", fixLabel: "security audit", blocking: true, readOnly: true, role: "judge" },
+  REVIEW: { phase: "REVIEW", fn: review, gate: "audit-status", fixPhase: "FIX_REVIEW", fixLabel: "code review", blocking: true, readOnly: true, role: "judge" },
+  DOC_SYNC: { phase: "DOC_SYNC", fn: docSync, gate: "none", fixPhase: null, fixLabel: "", blocking: false, role: "executor" },
+  COMMIT_ALL: { phase: "COMMIT_ALL", fn: commitAll, gate: "none", fixPhase: null, fixLabel: "", blocking: false, role: "executor" },
 };
 
 /**
@@ -310,12 +347,27 @@ export interface CycleEngineOptions {
    * `cfg.sandbox` is enabled one is created lazily against `cfg.projectPath`.
    */
   worktrees?: WorktreeManager;
+  /**
+   * Builds the port for a role's agent (ADR-80). Defaults to the registry, which
+   * dials the real runtime; a test passes a fake so no daemon is needed.
+   */
+  portFactory?: (agent: string) => RuntimePort | IAgentRuntime;
 }
 
 export class CycleEngine {
   private cfg: RunConfig;
   readonly runtime: RuntimePort;
-  private activeSession?: RuntimeSession;
+  /**
+   * The session of the phase currently running.
+   *
+   * A stack rather than a single slot because concurrent read-only phases (ADR-80)
+   * overlap: each opens its own session and the judge turn must ask for the one
+   * its own phase opened, not whichever phase started last.
+   */
+  private sessionStack: RuntimeSession[] = [];
+  private get activeSession(): RuntimeSession | undefined {
+    return this.sessionStack.at(-1);
+  }
   private plan: { content: string; iterations: Iteration[] };
   private state: HarnessState;
   private models: Models;
@@ -340,6 +392,26 @@ export class CycleEngine {
   private iterationToolCalls?: Array<{ call: RuntimeToolCall; phase: PhaseName }>;
   /** Policy rule names the runtime enforced during the current iteration. */
   private iterationPolicyRules?: string[];
+  /**
+   * Where the running phase's session is scoped, so the judge reads the same tree
+   * the audit did (the sandbox worktree when sandboxed).
+   */
+  private currentDirectory?: string;
+  /**
+   * One port per role that runs on an agent of its own (ADR-80).
+   *
+   * The run's own port stays `this.runtime`; this map only holds the roles whose
+   * configured agent differs from it. Ports are created lazily, on the first
+   * phase of that role, and disposed with the engine — a run that never uses a
+   * role agent never pays for its daemon.
+   */
+  private rolePorts = new Map<RoleName, RuntimePort>();
+  /** Builds a port for a runtime id; overridable so tests need no daemon. */
+  private portFactory?: (agent: string) => RuntimePort | IAgentRuntime;
+  /** Which runtime each role runs on; a missing entry means the run's own. */
+  private roleAgents: Partial<Record<RoleName, string>> = {};
+  /** The iteration's diff anchor, so the judge's committed range is the right one. */
+  private currentBaseCommit?: string;
   private abortRequested = false;
   private worktrees?: WorktreeManager;
   private sandboxEnabledCache?: boolean;
@@ -370,8 +442,13 @@ export class CycleEngine {
           projectPath: opts.cfg.projectPath,
         });
     this.plan = opts.plan;
-    this.models = resolveModels(opts.cfg.thinker, opts.cfg.executor);
+    this.models = resolveModels(opts.cfg.thinker, opts.cfg.executor, opts.cfg.judge);
     this.worktrees = opts.worktrees;
+    // The per-role agents (ADR-80): a role that names an agent of its own runs on
+    // a port of that agent; every other role keeps the run's port. Injected by a
+    // test, or built from the registry on first use.
+    this.roleAgents = this.cfg.roleAgents ?? {};
+    this.portFactory = opts.portFactory;
     if (opts.state) {
       this.state = opts.state;
     } else {
@@ -688,6 +765,10 @@ export class CycleEngine {
       return this.outcome;
     } finally {
       this.running = false;
+      // A role port is a whole daemon (or a whole SDK client): release the ones
+      // this run opened, so three roles on three runtimes do not leak two of them
+      // into the next run (ADR-80).
+      await this.disposeRolePorts();
     }
 
     if (this.abortRequested) return this.finishAborted();
@@ -704,6 +785,28 @@ export class CycleEngine {
     this.persist();
     events.emit("done", { reason: "completed" });
     return this.outcome;
+  }
+
+  /**
+   * Release the ports built for roles that ran on their own agent.
+   *
+   * Best-effort and never throwing: a port that cannot close is a leaked daemon,
+   * which is worth a warning, not a failed run whose real work already committed.
+   */
+  private async disposeRolePorts(): Promise<void> {
+    const ports = [...this.rolePorts.values()];
+    this.rolePorts.clear();
+    for (const port of ports) {
+      try {
+        await port.dispose?.();
+      } catch (err) {
+        events.emit("log", {
+          level: "warn",
+          message: `[roles] could not release "${port.name}": ${(err as Error).message}`,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
   }
 
   private persist(): void {
@@ -935,10 +1038,47 @@ export class CycleEngine {
         ? treeHash(workPath)
         : undefined;
 
-      for (const [stepIndex, step] of steps.entries()) {
+      // The pipeline as stages (ADR-80). A stage of one step is the sequential
+      // behaviour the engine always had; a stage of several is a run of adjacent
+      // read-only audits that may overlap. The order is never changed — only
+      // adjacency overlaps — so "parallelize, but never reorder the gates" is a
+      // property of `planStages`, not of the engine's good behaviour.
+      const staticStages = stagesFor(steps);
+      const orchestration = await this.orchestrate(iteration, staticStages);
+      let stageCursor = 0;
+      const indexedStages = planStages(steps).map((stage, stageIndex) => {
+        // A stage the orchestrator did not ask to overlap is *unwrapped* into its
+        // own steps: each one becomes a sequential stage, which is exactly the
+        // pipeline huginn ran before the role existed. Expanding here (rather
+        // than only disabling the flag) is what proves "the orchestrator cannot
+        // skip a gate": the gates are the same array, only regrouped.
+        const stepsInStage = stage.map((step) => ({ step, index: stageCursor++ }));
+        const overlaps = orchestration.parallelStages.includes(stageIndex);
+        if (overlaps || stage.length === 1) return [{ entries: stepsInStage, overlap: overlaps }];
+        return stepsInStage.map((entry) => ({ entries: [entry], overlap: false }));
+      }).flat();
+
+      for (const { entries, overlap } of indexedStages) {
         if (this.abortRequested) return;
-        if (stepIndex < resumeIndex) continue;
-        if (this.cfg.onlyPhase && step.phase !== this.cfg.onlyPhase) continue;
+        const selected = entries.filter(({ step, index }) => {
+          if (this.cfg.onlyPhase) return step.phase === this.cfg.onlyPhase;
+          return index >= resumeIndex;
+        });
+        if (selected.length === 0) continue;
+
+        // A concurrent stage (more than one read-only audit) drains as a whole:
+        // every verdict is collected before the next stage starts, so a gate can
+        // never be skipped because a sibling finished first. A stage that resume
+        // only half-finished is *not* concurrent again — the finished audit is
+        // kept and the remaining one runs on its own, which is exactly what the
+        // cursor promised.
+        if (selected.length > 1 && overlap && !this.cfg.onlyPhase) {
+          await this.runConcurrentStage(selected, ctx, sessionId, iteration, verdicts);
+          this.persist();
+          continue;
+        }
+
+        const [{ step }] = selected;
 
         this.state.currentPhase = step.phase;
         this.lastVerdict = undefined;
@@ -1660,9 +1800,19 @@ export class CycleEngine {
     label: string,
     model: Models[keyof Models],
     fn: (scopedCtx: PhaseContext, sessionId: string) => Promise<T>,
+    /**
+     * Which role's model this is, so the role's thinking effort is the one that
+     * travels with it (ADR-80). Derived from the reference when omitted, which
+     * keeps every existing call site honest without repeating itself.
+     */
+    role: RoleName | "none" = this.roleOfModel(model),
   ): Promise<T> {
+    // The role's own runtime, when it has one (ADR-80). Everything below is
+    // per-port: the sink's streaming flag, the session and the ledger all belong
+    // to the runtime that actually ran the phase.
+    const runtime = this.portForRole(role);
     const sink = createRuntimeSink({
-      streaming: this.runtime.capabilities.streaming,
+      streaming: runtime.capabilities.streaming,
       iteration: iteration.index,
       phase: label,
       onUsage: (event) => {
@@ -1675,18 +1825,26 @@ export class CycleEngine {
         this.persist();
       },
     });
-    const session = await this.runtime.createSession({
+    const sessionDirectory = ctx.directory ?? ctx.projectPath;
+    // The judge turn reads the increment from the same tree this phase writes to,
+    // so a review of a sandbox sees the sandbox (ADR-80).
+    this.currentDirectory = sessionDirectory;
+    if (ctx.baseCommit) this.currentBaseCommit = ctx.baseCommit;
+    const session = await runtime.createSession({
       title: `iter ${iteration.index}: ${sanitizeTerminalText(label)}`,
-      directory: ctx.directory ?? ctx.projectPath,
+      directory: sessionDirectory,
       model: formatModel(model),
+      // The role's thinking effort travels with its model (ADR-80). A runtime
+      // that cannot honour the field ignores it; a role without one sends
+      // nothing and the model keeps its own default.
+      ...this.effortOption(role),
       permissions: this.cfg.permissions,
       sink,
       onPermission: permissionHandlerFor(this.cfg.permissions, (request) =>
         this.requestDecision(request),
       ),
     });
-    const previous = this.activeSession;
-    this.activeSession = session;
+    this.sessionStack.push(session);
     const scopedCtx: PhaseContext = { ...ctx, session, sessionId: session.id };
     try {
       return await fn(scopedCtx, session.id);
@@ -1713,7 +1871,10 @@ export class CycleEngine {
         // A ledger that cannot be read is a missing block in the receipt, never a
         // failed phase.
       }
-      if (this.activeSession === session) this.activeSession = previous;
+      // Pop only when this session is still the innermost one: a nested
+      // session (a judge turn opening its own) already unwound.
+      if (this.sessionStack.at(-1) === session) this.sessionStack.pop();
+      else this.sessionStack = this.sessionStack.filter((open) => open !== session);
       await session.close();
     }
   }
@@ -1723,29 +1884,111 @@ export class CycleEngine {
   }
 
   /**
-   * Run one pipeline step in its own clean session. The session is created per
-   * *phase* (not per prompt): a phase's sub-audits share one role, while the
-   * next phase starts fresh.
+   * The runtime a role runs on (ADR-80).
+   *
+   * The run's own port unless the role names an agent of its own, in which case a
+   * port for that agent is built once and kept: three roles on three runtimes is
+   * the point, and a per-phase construction would dial a daemon on every step.
    */
+  private portForRole(role: RoleName | "none"): RuntimePort {
+    if (role === "none") return this.runtime;
+    const agent = this.roleAgents[role];
+    if (!agent || agent === (this.runtime.target ?? this.runtime.id)) return this.runtime;
+    const existing = this.rolePorts.get(role);
+    if (existing) return existing;
+    const port = this.portFactory
+      ? // A factory may hand back either era of runtime; the bridge makes both a
+        // port, exactly as the constructor's own `runtime` option does.
+        asRuntimePort(this.portFactory(agent))
+      : getEnginePort(agent as never, {
+          port: this.cfg.port,
+          projectPath: this.cfg.projectPath,
+          permissions: this.cfg.permissions,
+        });
+    this.rolePorts.set(role, port);
+    events.emit("log", {
+      level: "info",
+      message:
+        `[roles] ${role} runs on "${agent}" (${port.name}), ` +
+        `the run's own runtime is "${this.runtime.target ?? this.runtime.id}"`,
+      timestamp: new Date().toISOString(),
+    });
+    return port;
+  }
+
+  /**
+   * The model a step runs on, resolved from the role the step declares.
+   *
+   * One accessor so the engine never has to remember which phases belong to the
+   * judge: `REVIEW`/`SECURE_CHECK` declare `role: "judge"` and get that model,
+   * everything that writes gets the executor, and a role-less step (the
+   * deterministic `VERIFY`) never reaches here because it opens no session.
+   */
+  private modelFor(step: PipelineStep): Models[keyof Models] {
+    if (step.role === "thinker") return this.models.thinker;
+    if (step.role === "judge") return this.models.judge;
+    return this.models.executor;
+  }
+
+  /**
+   * Which role a resolved model reference belongs to.
+   *
+   * A reference is all `withPhaseSession` receives, so this is how a session gets
+   * the right thinking effort without every call site having to repeat it. Two
+   * roles may share a model (the judge defaults to the executor); in that case the
+   * first role in declaration order wins, which is harmless because the effort is
+   * read from the role the caller passes explicitly wherever it matters.
+   */
+  private roleOfModel(model: Models[keyof Models]): RoleName {
+    const reference = formatModel(model);
+    if (reference === formatModel(this.models.thinker)) return "thinker";
+    if (reference === formatModel(this.models.judge)) return "judge";
+    return "executor";
+  }
+
+  /**
+   * The `reasoning` session option for a role, when one was configured.
+   *
+   * Returns an empty object rather than `{ reasoning: undefined }` so a runtime
+   * that enumerates its options never sees an explicit `undefined`.
+   */
+  private effortOption(role: RoleName | "none"): { reasoning?: string } {
+    if (role === "none") return {};
+    const effort = this.cfg.reasoning?.[role];
+    return effort ? { reasoning: effort } : {};
+  }
+
   private async runPhase(
     step: PipelineStep,
     ctx: PhaseContext,
     _sessionId: string,
     iteration: Iteration,
+    /**
+     * Run without touching the engine's own cursors (ADR-80). A step inside a
+     * concurrent stage must not claim `currentPhase`/`lastVerdict` — the stage
+     * owns the ordering and collects the verdicts itself.
+     */
+    isolated = false,
+    role: RoleName | "none" = step.role ?? "executor",
   ): Promise<void> {
     // `VERIFY` runs deterministic commands and never prompts an agent, so it
     // gets no session: opening one would be waste (and one more failure point).
     if (step.phase === "VERIFY") {
       try {
-        await this.runPhaseBody(step, ctx, ctx.sessionId, iteration);
+        await this.runPhaseBody(step, ctx, ctx.sessionId, iteration, isolated);
       } finally {
         this.noteWorldChanges(iteration.index, step.phase);
       }
       return;
     }
     try {
-      await this.withPhaseSession(ctx, iteration, step.phase, this.models.executor, (scopedCtx, scopedId) =>
-        this.runPhaseBody(step, scopedCtx, scopedId, iteration),
+      await this.withPhaseSession(
+        ctx,
+        iteration,
+        step.phase,
+        this.modelFor(step),
+        (scopedCtx, scopedId) => this.runPhaseBody(step, scopedCtx, scopedId, iteration, isolated),
+        role,
       );
     } finally {
       // In a `finally`, so an aborted or thrown phase — the ones most likely to
@@ -1800,8 +2043,16 @@ export class CycleEngine {
     ctx: PhaseContext,
     sessionId: string,
     iteration: Iteration,
-  ): Promise<void> {
-    this.state.currentPhase = step.phase;
+    isolated = false,
+  ): Promise<Verdict> {
+    // A step inside a concurrent stage runs isolated: in-place runs may report
+    // their verdict back instead of only mutating the engine's own cursor, and
+    // `this.state.currentPhase`/`lastVerdict` stay owned by the sequential path.
+    if (!isolated) this.state.currentPhase = step.phase;
+    const resetLastVerdict = !isolated;
+    // The verdict this step reached, tracked locally so an isolated run does not
+    // have to read (or write) the engine's shared cursor.
+    let lastGateVerdict: Verdict | undefined;
     const key = this.attemptKey(iteration.index, step.phase);
     const attempts = this.state.phaseAttempts[key] ?? 0;
     const attempt = attempts + 1;
@@ -1812,22 +2063,22 @@ export class CycleEngine {
       iterationTitle: sanitizeTerminalText(iteration.title),
       phase: step.phase,
       attempt,
-      model: formatModel(this.models.executor),
+      model: formatModel(this.modelFor(step)),
       startedAt: new Date().toISOString(),
     });
 
     for (let attemptRun = 0; attemptRun < this.cfg.maxRetries + 1; attemptRun++) {
       await this.waitIfPaused();
-      if (this.abortRequested) return;
+      if (this.abortRequested) return "skipped";
 
       const curAttempt = attempts + 1 + attemptRun;
-      const model = this.models.executor;
+      const model = this.modelFor(step);
 
       let result: GatedPhaseResult;
       try {
         result = await this.runOnce(step, ctx, sessionId, iteration, curAttempt, model);
       } catch (err) {
-        if (this.abortRequested) return; // deliberate abort, not a phase failure
+        if (this.abortRequested) return "skipped"; // deliberate abort, not a phase failure
         // Phase-level failure (provider stall / timeout / API error): retry the
         // phase, then escalate instead of letting one stall kill the whole run.
         const msg = err instanceof Error ? err.message : String(err);
@@ -1849,10 +2100,10 @@ export class CycleEngine {
         });
         if (decision === "abort") {
           this.abortRequested = true;
-          return;
+          return "skipped";
         }
         if (decision === "continue") {
-          return;
+          return "skipped";
         }
         attemptRun = -1; // retry, reset loop
         continue;
@@ -1885,13 +2136,14 @@ export class CycleEngine {
         verdict = mergeAuditVerdict(marker ?? null, judge.status);
       }
       result.verdict = verdict;
-      this.lastVerdict = verdict;
+      lastGateVerdict = verdict;
+      if (resetLastVerdict) this.lastVerdict = verdict;
       const durationMs = new Date(result.finishedAt).getTime() - new Date(result.startedAt).getTime();
       this.record(result, iteration.index, step, curAttempt, durationMs);
       this.persist();
 
       if (verdict !== "blocked" || !step.blocking) {
-        return;
+        return verdict;
       }
 
       events.emit("log", {
@@ -1927,10 +2179,10 @@ export class CycleEngine {
         });
         if (decision === "abort") {
           this.abortRequested = true;
-          return;
+          return "skipped";
         }
         if (decision === "continue") {
-          return;
+          return "skipped";
         }
         attemptRun = -1; // retry, reset loop
         continue;
@@ -1954,21 +2206,39 @@ export class CycleEngine {
         });
       } else if (attemptRun < this.cfg.maxRetries && step.fixPhase) {
         await this.waitIfPaused();
-        if (this.abortRequested) return;
+        if (this.abortRequested) return "skipped";
 
         const tactical = step.fixPhase === "FIX_VERIFY" || step.fixPhase === "FIX_TEST";
         const direct = tactical && curAttempt === 1;
-        let remediation: Remediation = { actionItems: result.actionItems };
-        if (!direct) {
+        // The judge already decided the corrections for a judge-owned gate, so a
+        // `REVIEW`/`SECURE_CHECK` block goes straight to the executor with that
+        // plan: paying the architect to re-diagnose a decision the judge just made
+        // is how a fix round turned into a rewrite (ADR-80). A gate with no plan
+        // keeps the previous diagnosis path untouched.
+        const judged = step.role === "judge" && hasCorrectionPlan(result.correctionPlan);
+        // The evidence of the previous fix attempt travels with a re-run: a second
+        // judge round must see what the executor actually did, not the same
+        // report twice (ADR-80). Read from the report the fix turn persisted, so
+        // the evidence is the artifact on disk, not a re-rendered summary.
+        const attemptEvidence = this.previousAttemptEvidence(iteration.index, step, curAttempt);
+        let remediation: Remediation = {
+          actionItems: result.actionItems,
+          ...(result.correctionPlan ? { correctionPlan: result.correctionPlan } : {}),
+        };
+        if (!direct && !judged) {
           const diagnosed = await this.runDiagnosis(
             step,
             ctx,
             iteration,
             curAttempt,
-            result.raw,
+            `${result.raw}${attemptEvidence}`,
             result.actionItems,
           );
-          remediation = { plan: diagnosed.plan, actionItems: result.actionItems };
+          remediation = {
+            plan: diagnosed.plan,
+            actionItems: result.actionItems,
+            ...(result.correctionPlan ? { correctionPlan: result.correctionPlan } : {}),
+          };
         }
 
         events.emit("phaseStart", {
@@ -2011,10 +2281,10 @@ export class CycleEngine {
         });
         if (decision === "abort") {
           this.abortRequested = true;
-          return;
+          return "skipped";
         }
         if (decision === "continue") {
-          return;
+          return "skipped";
         }
         // retry: reset retry budget and loop again
         // (allows the human to keep fixing manually then re-running)
@@ -2033,13 +2303,16 @@ export class CycleEngine {
       });
       if (decision === "abort") {
         this.abortRequested = true;
-        return;
+        return "skipped";
       }
       if (decision === "continue") {
-        return;
+        return "skipped";
       }
       attemptRun = -1; // retry, reset loop
     }
+    // The retry budget is exhausted and the loop fell through: report the last
+    // verdict the gate produced instead of leaving the caller with nothing.
+    return lastGateVerdict ?? this.lastVerdict ?? "blocked";
   }
 
   /**
@@ -2056,17 +2329,34 @@ export class CycleEngine {
     if (!session) {
       throw new Error("No agent session available for judge phase");
     }
+    const judgeModel = formatModel(this.models.judge);
+    // Read the increment from the repository before judging it (ADR-80): a judge
+    // that only sees the author's report is reviewing a review. The evidence is
+    // collected here, from the same worktree the phase ran in, and bounded.
+    const evidence = formatJudgeEvidence(
+      collectJudgeEvidence({
+        // The judge reads the tree the audit ran against: the sandbox worktree
+        // when the iteration is sandboxed, the project otherwise.
+        projectPath: this.currentDirectory ?? this.cfg.projectPath,
+        ...(this.currentBaseCommit ? { baseCommit: this.currentBaseCommit } : {}),
+      }),
+    );
     const judge = await judgePhase(
       session,
-      this.models.executor,
+      // The judge turn is the judge's own role; it used to run on the executor
+      // because there was no other model to run it on (ADR-80).
+      this.models.judge,
       step.phase,
       result.raw,
       MAX_JUDGE_ACTION_ITEMS,
       this.cfg.phaseTimeoutMs,
+      evidence,
     );
     // Keep the structured items for the remediation turn instead of discarding
-    // them and forcing the fixer to re-read the prose.
+    // them and forcing the fixer to re-read the prose. The plan travels with
+    // them: it is what the executor applies item by item (ADR-80).
     if (judge.actionItems.length > 0) result.actionItems = judge.actionItems;
+    if (judge.correctionPlan) result.correctionPlan = judge.correctionPlan;
     if (!judge.parsed) {
       events.emit("log", {
         level: "warn",
@@ -2076,7 +2366,7 @@ export class CycleEngine {
     }
     events.emit("log", {
       level: "info",
-      message: `[judge ${step.phase}] ${judge.summary}`,
+      message: `[judge ${step.phase}] (${judgeModel}) ${judge.summary}`,
       timestamp: new Date().toISOString(),
     });
     return judge;
@@ -2276,6 +2566,238 @@ export class CycleEngine {
         finishedAt: now,
       },
     });
+  }
+
+  /**
+   * Ask the thinker which declared-concurrent stages to overlap (ADR-80).
+   *
+   * The call is optional by design: `--no-orchestrate`, a profile with nothing
+   * concurrent, an `--only-phase` debug run, or a thinker that fails or answers
+   * something unusable all fall back to the static policy, which is exactly what
+   * huginn did before the role existed. The orchestrator can therefore only ever
+   * *narrow* what the graph allows, never widen it.
+   */
+  private async orchestrate(
+    iteration: Iteration,
+    stages: StagePlan[],
+  ): Promise<ReturnType<typeof staticPlan>> {
+    const fallback = staticPlan(stages);
+    if (this.cfg.orchestrate === false) {
+      events.emit("log", {
+        level: "info",
+        message: `${describeOrchestration(fallback, this.cfg.profile)} — disabled for this run`,
+        timestamp: new Date().toISOString(),
+      });
+      return fallback;
+    }
+    // Nothing to decide: with no declared-concurrent stage, or exactly one, the
+    // answer is already fixed by the graph — the only thing the orchestrator
+    // could do is switch concurrency *off*, which is a decision the user makes
+    // with `--no-orchestrate`, not one worth a model turn on every iteration.
+    // Paying the thinker to confirm a single legal option is waste, and a turn
+    // per iteration before SPEC_AUDIT is a cost every run would carry.
+    const choices = stages.filter((stage) => stage.concurrent).length;
+    // `--orchestrate` (explicit `true`) asks anyway: a user who turned the role on
+    // for a profile with a single legal overlap wants the thinker's reasoning in
+    // the log and the receipt, and is paying for it knowingly.
+    const forceAsk = this.cfg.orchestrate === true;
+    if ((choices < 2 && !forceAsk) || this.cfg.onlyPhase) return fallback;
+
+    const prompt = orchestrationPrompt(stages, {
+      iteration: iteration.index,
+      title: iteration.title,
+      ...(iteration.goal ? { goal: iteration.goal } : {}),
+      ...(this.cfg.profile ? { profile: this.cfg.profile } : {}),
+    });
+
+    let answer: ReturnType<typeof parseOrchestrationAnswer> = {};
+    try {
+      const res = await this.withPhaseSession(
+        { ...this.phaseContextForPrompt() },
+        iteration,
+        "ORCHESTRATE",
+        this.models.thinker,
+        (scopedCtx) => scopedCtx.session!.prompt({ text: prompt, model: formatModel(this.models.thinker) }),
+        "thinker",
+      );
+      answer = parseOrchestrationAnswer(extractJson(res.text));
+    } catch (err) {
+      events.emit("log", {
+        level: "warn",
+        message: `[orchestrator] the thinker could not answer (${
+          err instanceof Error ? err.message : String(err)
+        }); using the profile's own policy`,
+        timestamp: new Date().toISOString(),
+      });
+      return fallback;
+    }
+
+    const plan = applyOrchestration(stages, answer, "thinker");
+    events.emit("log", {
+      level: "info",
+      message: describeOrchestration(plan, this.cfg.profile) +
+        (plan.rationale ? ` — ${plan.rationale}` : ""),
+      timestamp: new Date().toISOString(),
+    });
+    return plan;
+  }
+
+  /**
+   * The minimal context an ORCHESTRATE turn needs.
+   *
+   * The session is opened per prompt and closed again, so the context only has to
+   * name the directory and the project: nothing in the prompt reads the issue's
+   * spec or diff.
+   */
+  private phaseContextForPrompt(): PhaseContext {
+    return {
+      session: undefined,
+      sessionId: "",
+      models: this.models,
+      projectPath: this.cfg.projectPath,
+      directory: this.cfg.projectPath,
+      iteration: { index: 0, title: "", prompt: "", startLine: 0 },
+      specPath: this.cfg.specPath,
+      adrPath: this.cfg.adrPath,
+      planPath: this.cfg.planPath,
+      modules: [],
+      phaseTimeoutMs: this.cfg.phaseTimeoutMs,
+    };
+  }
+
+  /**
+   * Run a stage of adjacent read-only audits concurrently (ADR-80).
+   *
+   * The contract is narrow on purpose:
+   *
+   * - Only steps the graph marked concurrent reach here, and those are exactly
+   *   the ones whose `readOnly` guard is enforced at runtime. A step that writes
+   *   is a stage of its own and never overlaps.
+   * - Every step still opens its own session and gets its own role model.
+   * - The stage *drains*: all verdicts are collected, then a blocked verdict
+   *   blocks the iteration exactly as a sequential step would. Ordering between
+   *   the steps is irrelevant because none of them can write.
+   * - The resume cursor names every phase in flight, so a run killed mid-stage
+   *   restarts the whole stage instead of half of it.
+   */
+  private async runConcurrentStage(
+    entries: Array<{ step: PipelineStep; index: number }>,
+    ctx: PhaseContext,
+    sessionId: string,
+    iteration: Iteration,
+    verdicts: Array<{ phase: PhaseName; verdict?: Verdict }>,
+  ): Promise<void> {
+    const phases = entries.map(({ step }) => step.phase);
+    events.emit("log", {
+      level: "info",
+      message: `[concurrency] running ${phases.join(" + ")} concurrently (read-only, no gate reordered)`,
+      timestamp: new Date().toISOString(),
+    });
+
+    // The cursor names the whole stage: a kill mid-way must restart all of it,
+    // because "SECURE_CHECK finished, REVIEW did not" is not a state the next
+    // run can trust when both audits read the same tree.
+    if (!this.cfg.onlyPhase) {
+      this.state.resume = {
+        iteration: iteration.index,
+        phase: phases[0]!,
+        phases,
+        at: new Date().toISOString(),
+      };
+      this.persist();
+    }
+
+    const settled = await Promise.allSettled(
+      entries.map(async ({ step }) => {
+        const verdict = await this.runPhaseIsolated(step, ctx, iteration);
+        return { phase: step.phase, verdict };
+      }),
+    );
+
+    let blocked = false;
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        // A rejected member is a phase error, not a verdict: it must not be
+        // silently dropped, or a crashed audit would look like a passing one.
+        const reason = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+        events.emit("log", {
+          level: "warn",
+          message: `[concurrency] a concurrent audit failed: ${reason}`,
+          timestamp: new Date().toISOString(),
+        });
+        blocked = true;
+        continue;
+      }
+      const { phase, verdict } = outcome.value;
+      verdicts.push({ phase, verdict });
+      if (verdict === "blocked") blocked = true;
+    }
+
+    // The stage's combined verdict is the most blocking one it produced: a
+    // concurrent pair cannot pass the iteration if either audit blocked.
+    this.lastVerdict = blocked ? "blocked" : "pass";
+    this.state.currentPhase = phases[phases.length - 1]!;
+
+    if (!this.abortRequested && !blocked && this.state.resume) {
+      this.state.resume = undefined;
+      this.persist();
+    }
+  }
+
+  /**
+   * One step of a concurrent stage: its body, its session and its world-change
+   * note, without touching the engine's own cursors.
+   */
+  private async runPhaseIsolated(
+    step: PipelineStep,
+    ctx: PhaseContext,
+    iteration: Iteration,
+  ): Promise<Verdict> {
+    try {
+      return await this.withPhaseSession(
+        ctx,
+        iteration,
+        step.phase,
+        this.modelFor(step),
+        (scopedCtx, scopedId) => this.runPhaseBody(step, scopedCtx, scopedId, iteration, true),
+        step.role ?? "executor",
+      );
+    } finally {
+      this.noteWorldChanges(iteration.index, step.phase);
+    }
+  }
+
+  /**
+   * What the previous fix attempt reported, as a bounded prompt paragraph.
+   *
+   * A retry that re-sends the same findings makes the second round a repeat of
+   * the first: the executor is asked to fix work it may already have changed, and
+   * the judge sees no evidence of the attempt. This reads the fix turn's own
+   * persisted report (the artifact, not a re-rendered summary) and bounds it, so
+   * the retry prompt names what was done. Absent on a first attempt, and absent
+   * when the report cannot be read — never a failed phase.
+   */
+  private previousAttemptEvidence(
+    iterationIndex: number,
+    step: PipelineStep,
+    curAttempt: number,
+  ): string {
+    if (curAttempt <= 1 || !step.fixPhase) return "";
+    try {
+      const fixAttempt = Math.max(1, curAttempt - 1);
+      const candidates = [
+        join(reportsDir(this.cfg.projectPath), `${String(iterationIndex).padStart(2, "0")}-${step.fixPhase}-${fixAttempt}.md`),
+        join(reportsDir(this.cfg.projectPath), `${String(iterationIndex).padStart(2, "0")}-${step.phase}-${fixAttempt}.md`),
+      ];
+      const found = candidates.find((candidate) => existsSync(candidate));
+      if (!found) return "";
+      const body = readFileSync(found, "utf8").trim();
+      if (body === "") return "";
+      const bounded = body.length > 4_000 ? `${body.slice(0, 4_000)}\n...[truncated]` : body;
+      return `\n\n## Previous attempt (from ${basename(found)})\n${bounded}`;
+    } catch {
+      return "";
+    }
   }
 
   /**

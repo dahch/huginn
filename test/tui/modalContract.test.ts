@@ -222,7 +222,7 @@ const CASES: Case[] = [
       // The first Enter picks the thinker and advances: the visible proof that
       // the key was consumed as a confirm instead of being swallowed.
       expect(onSelect).not.toHaveBeenCalled();
-      expect(output).toContain("Step 2/3");
+      expect(output).toContain("Step 2: Choose Executor");
     },
     mount: ({ onClose, onSelect }) =>
       React.createElement(ModelPickerModal, {
@@ -710,6 +710,7 @@ describe("the key grammar is documented, not just implemented", () => {
       "McpInspectorModal.tsx",
       "ModelPickerModal.tsx",
       "ProfilePickerModal.tsx",
+      "ProviderWizardModal.tsx",
       "SkillsModal.tsx",
     ]);
     for (const testCase of CASES) {
@@ -832,9 +833,10 @@ describe("modal error paths stay inside the frame", () => {
     );
     await view.press(ENTER); // thinker
     await view.press(ENTER); // executor
+    await view.press(ENTER); // judge
     await view.press("x"); // not this step's key
     const beforeConfirm = view.output();
-    expect(beforeConfirm).toContain("Step 3/3");
+    expect(beforeConfirm).toContain("Step 5: Save Model Preferences");
     expect(onSelect).not.toHaveBeenCalled();
 
     await view.press("3"); // Session Only

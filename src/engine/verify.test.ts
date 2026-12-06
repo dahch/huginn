@@ -134,6 +134,7 @@ describe("VERIFY phase", () => {
       models: {
         thinker: { providerID: "x", modelID: "y" },
         executor: { providerID: "x", modelID: "y" },
+        judge: { providerID: "x", modelID: "y" },
       },
       iteration: { ...iteration, verification },
       specPath: "",

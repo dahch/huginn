@@ -28,6 +28,7 @@ import { resolveDatabasePath } from "@dahch/muninn";
 import { DecisionBroker } from "./decisionBroker";
 import { events, type LiveStage } from "./engineEvents";
 import { formatQuestionAnswer, parseQuestionBlock } from "./questionBlock.js";
+import { QuestionBlockRedactor } from "./streamRedact.js";
 import { randomUUID } from "node:crypto";
 import type { DecisionChoice, DecisionRequest, QuestionItem } from "./types";
 import { formatModel, resolveModels, type Models } from "./modelRouter";
@@ -391,7 +392,7 @@ export class LiveEngine {
           serverTimeoutMs: opts.cfg.serverTimeoutMs,
           projectPath: opts.cfg.projectPath,
         });
-    this.models = resolveModels(opts.cfg.thinker, opts.cfg.executor);
+    this.models = resolveModels(opts.cfg.thinker, opts.cfg.executor, opts.cfg.judge);
     this.idea = opts.idea;
 
     const now = new Date().toISOString();
@@ -602,12 +603,18 @@ export class LiveEngine {
     }
   }
 
-  updateModels(models: { thinker?: string; executor?: string }): Models {
+  updateModels(models: { thinker?: string; executor?: string; judge?: string }): Models {
     const newThinker = models.thinker ?? formatModel(this.models.thinker);
     const newExecutor = models.executor ?? formatModel(this.models.executor);
-    this.models = resolveModels(newThinker, newExecutor);
+    // An omitted judge follows the executor when the executor itself moved;
+    // otherwise it is the role-specific setting the user already chose (ADR-80).
+    const newJudge =
+      models.judge ??
+      (models.executor === undefined ? formatModel(this.models.judge) : undefined);
+    this.models = resolveModels(newThinker, newExecutor, newJudge);
     this.cfg.thinker = newThinker;
     this.cfg.executor = newExecutor;
+    if (newJudge !== undefined) this.cfg.judge = newJudge;
     return this.models;
   }
 
@@ -1298,33 +1305,72 @@ export class LiveEngine {
   }
 
   private getSink(): EventSink {
-    this.sink ??= createRuntimeSink({
+    if (this.sink) return this.sink;
+    const inner = createRuntimeSink({
       streaming: this._runtime.capabilities.streaming,
       phase: "LIVE",
     });
+    if (!this._runtime.capabilities.streaming) {
+      this.sink = inner;
+      return inner;
+    }
+    // A streaming runtime forwards every delta, and the question protocol used to
+    // be enforced only on the final reply — so the raw block scrolled through the
+    // stream panel while the modal opened below it (ADR-80). The redactor holds
+    // back anything that could be a marker and drops a complete block, so what the
+    // panel shows never contains one.
+    const redactor = new QuestionBlockRedactor();
+    this.sink = (event): void => {
+      if (event.type === "text") {
+        const visible = redactor.push(event.text);
+        if (visible !== "") inner({ type: "text", text: visible });
+        return;
+      }
+      if (event.type === "done") {
+        // Release a held tail: a turn that ends without closing a block must not
+        // swallow its own last words.
+        const tail = redactor.flush();
+        if (tail !== "") inner({ type: "text", text: tail });
+      }
+      inner(event);
+    };
     return this.sink;
   }
 
   /** The backend's question channel, routed through the live decision modal. */
   private async handleQuestion(request: QuestionRequest): Promise<QuestionAnswer> {
-    const summary = request.questions.map((q) => q.question).join("\n\n");
-    const choice = await this.requestDecision({
-      id: request.id,
-      kind: "question",
-      iteration: 0,
-      phase: "LIVE",
-      attempt: 1,
-      message: `Question asked:\n${summary}`,
-      questionId: request.id,
-      questionSessionId: request.sessionId,
-      questionItems: request.questions as QuestionItem[],
-    });
-    if (choice === "deny" || choice === "abort") return "deny";
-    return {
-      answers: request.questions.map((q) =>
-        q.options && q.options.length > 0 ? [q.options[0]!.label] : ["continue"],
-      ),
-    };
+    // One modal per question, so a block that asks three things gets three
+    // answers — the protocol's actual promise (REQ-37 / AC-37.3). This channel
+    // used to answer every question with its *first* option, which silently
+    // turned a user's choice into the default and made the backend's questions
+    // decorative.
+    const answers: string[][] = [];
+    for (let index = 0; index < request.questions.length; index += 1) {
+      const question = request.questions[index]!;
+      const choice = await this.requestDecision({
+        id: request.id,
+        kind: "question",
+        iteration: 0,
+        phase: "LIVE",
+        attempt: 1,
+        message: `Question asked:\n${question.question}`,
+        questionId: request.id,
+        questionSessionId: request.sessionId,
+        questionItems: [question as QuestionItem],
+        questionIndex: index,
+        questionTotal: request.questions.length,
+      });
+      if (choice === "deny" || choice === "abort") return "deny";
+      const picked = this.decisions.takeAnswers()[0];
+      answers.push(
+        picked && picked.trim() !== ""
+          ? [picked]
+          : question.options && question.options.length > 0
+            ? [question.options[0]!.label]
+            : ["continue"],
+      );
+    }
+    return { answers };
   }
 
   private throwIfAborted(): void {
@@ -1652,7 +1698,11 @@ export class LiveEngine {
         ? {
             state: {
               ...resumable,
-              models: { thinker: this.cfg.thinker, executor: this.cfg.executor },
+              models: {
+                thinker: this.cfg.thinker,
+                executor: this.cfg.executor,
+                ...(this.cfg.judge ? { judge: this.cfg.judge } : {}),
+              },
               mode: this.cfg.mode,
             },
           }

@@ -69,6 +69,8 @@ describe("resolveModelsFromConfig", () => {
     expect(resolveModelsFromConfig({ env: {} })).toEqual({
       thinker: DEFAULT_THINKER_MODEL,
       executor: DEFAULT_EXECUTOR_MODEL,
+      // No judge default of its own: it follows the executor (ADR-80).
+      judge: "",
     });
   });
 
@@ -77,7 +79,7 @@ describe("resolveModelsFromConfig", () => {
       resolveModelsFromConfig({
         env: { HUGINN_THINKER_MODEL: "env/thinker", HUGINN_EXECUTOR_MODEL: "env/executor" },
       }),
-    ).toEqual({ thinker: "env/thinker", executor: "env/executor" });
+    ).toEqual({ thinker: "env/thinker", executor: "env/executor", judge: "" });
   });
 
   it("prefers user config over the environment, per key", () => {
@@ -86,7 +88,7 @@ describe("resolveModelsFromConfig", () => {
         userConfig: { thinker: "user/thinker" },
         env: { HUGINN_THINKER_MODEL: "env/thinker", HUGINN_EXECUTOR_MODEL: "env/executor" },
       }),
-    ).toEqual({ thinker: "user/thinker", executor: "env/executor" });
+    ).toEqual({ thinker: "user/thinker", executor: "env/executor", judge: "" });
   });
 
   it("prefers project config over user config, per key", () => {
@@ -96,7 +98,7 @@ describe("resolveModelsFromConfig", () => {
         userConfig: { thinker: "user/thinker", executor: "user/executor" },
         env: { HUGINN_THINKER_MODEL: "env/thinker" },
       }),
-    ).toEqual({ thinker: "project/thinker", executor: "user/executor" });
+    ).toEqual({ thinker: "project/thinker", executor: "user/executor", judge: "" });
   });
 
   it("prefers CLI flags over every persistent layer", () => {
@@ -108,7 +110,7 @@ describe("resolveModelsFromConfig", () => {
         userConfig: { thinker: "user/thinker", executor: "user/executor" },
         env: { HUGINN_THINKER_MODEL: "env/thinker", HUGINN_EXECUTOR_MODEL: "env/executor" },
       }),
-    ).toEqual({ thinker: "flag/thinker", executor: "flag/executor" });
+    ).toEqual({ thinker: "flag/thinker", executor: "flag/executor", judge: "" });
   });
 
   it("treats blank values as absent and keeps falling through", () => {
@@ -130,6 +132,7 @@ describe("resolveModelsFromConfig", () => {
       expect(resolveModelsFromConfig({})).toEqual({
         thinker: "proc/thinker",
         executor: "proc/executor",
+        judge: "",
       });
     } finally {
       if (prevT === undefined) delete process.env.HUGINN_THINKER_MODEL;

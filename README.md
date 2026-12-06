@@ -435,8 +435,12 @@ override the detected locations.
 |------|---------|---------|
 | `--project <path>` | `cwd` | project being built — any directory inside a git work tree; a directory outside one is bootstrapped. `run` requires `plan.md`, `spec.md`, `adr.md` |
 | `--agent <id>` | resolved from config | AI agent runtime (`opencode`, `claude`, `codex`, `omp`, `commandcode`, `qwen`, `kimi`, `pi`, `cursor`, `devin`, `agy`, `mcode`, `mimo`) |
-| `--thinker <m>` | resolved from config (see [Model and Agent configuration](#model-and-agent-configuration)) | model used to **diagnose** a blocked gate (read-only remediation plan) and to draft the documents; it never edits code |
-| `--executor <m>` | resolved from config | model used for everything else (execution, gates, applying fixes, docs, commits) |
+| `--thinker <m>` | resolved from config (see [Model and Agent configuration](#model-and-agent-configuration)) | the **orchestrator** role: drafts the documents, diagnoses a blocked gate (read-only remediation plan) and decides which read-only stages overlap; it never edits code |
+| `--executor <m>` | resolved from config | model used for execution, gates, applying fixes, docs and commits |
+| `--judge <m>` | follows `--executor` | the **judge** role: runs `REVIEW` and `SECURE_CHECK`, decides what is wrong and writes the structured correction plan the executor applies. Unset keeps the pre-ADR-80 behaviour (the executor) |
+| `--thinker-agent` / `--executor-agent` / `--judge-agent <id>` | run's `--agent` | runtime each role runs on, so one role can use a different agent than the rest |
+| `--reasoning <role>=<level>` | — | thinking level per role (`judge=high`); repeatable, and only honoured where the runtime reports the model accepts one |
+| `--orchestrate` / `--no-orchestrate` | profile's own policy | let the thinker decide which declared-concurrent stages overlap this iteration / keep the static policy |
 | `--plan / --spec / --adr <file>` | `plan.md`/`spec.md`/`adr.md` | input documents (without the flag, `PLAN.md`/`SPEC.md`/`ADR.md` are found case-insensitively) |
 | `--mode auto\|supervised` | `auto` | `auto`: autonomous with a fix-retry budget, escalating to you only when it is exhausted; `supervised`: pause for your call at every blocked gate |
 | `--profile <id>` | `huginn` | Methodology profile: `huginn` (the **Huginn Cycle**, below) · `sdd` · `odd` · `rdd` · `strict-tdd` · `quality` · `lite` (see [Methodology profiles](#methodology-profiles)) |
@@ -480,11 +484,38 @@ precedence order, first non-empty value wins:
 
 ### Model Resolution Precedence
 
-1. CLI flag — `--thinker <m>` / `--executor <m>`
+1. CLI flag — `--thinker <m>` / `--executor <m>` / `--judge <m>`
 2. project config — `<project>/.huginn/config.json`
 3. user config — `~/.huginn/config.json`
-4. environment — `HUGINN_THINKER_MODEL` / `HUGINN_EXECUTOR_MODEL`
-5. defaults — thinker `anthropic/claude-opus-4-5`, executor `opencode/gpt-5.1-codex`
+4. environment — `HUGINN_THINKER_MODEL` / `HUGINN_EXECUTOR_MODEL` / `HUGINN_JUDGE_MODEL`
+5. defaults — thinker `anthropic/claude-opus-4-5`, executor `opencode/gpt-5.1-codex`; the judge has
+   **no default of its own** and follows the executor, which is where `REVIEW` ran before ADR-80
+
+The three **roles** are what a cycle actually runs on (ADR-80):
+
+| Role | Does | Runs |
+|------|------|------|
+| `thinker` | plans the iteration, diagnoses a blocked gate, decides which read-only stages overlap | the documents, `DIAGNOSE`, `ORCHESTRATE` |
+| `executor` | implements the increment and applies corrections | `SPEC_AUDIT`, `EXECUTE`, `TEST_MODULE`, `DOC_SYNC`, `COMMIT_ALL` and every `FIX_*` |
+| `judge` | decides what is wrong and writes the structured correction plan; never edits code | `REVIEW`, `SECURE_CHECK` and the judge turn |
+
+A role is a **pair (agent, model)** plus a thinking level. Each part is optional and falls back to the
+run's own value:
+
+```json
+{
+  "thinker": "anthropic/claude-opus-4-5",
+  "executor": "opencode/gpt-5.1-codex",
+  "judge": "anthropic/claude-opus-4-5",
+  "agents": { "judge": "claude" },
+  "reasoning": { "thinker": "high", "judge": "medium" }
+}
+```
+
+`agents.<role>` picks the **runtime** that role runs on (an id from `huginn runtime list`); unset
+means the run's `agent`, so a one-runtime setup is unaffected. `reasoning.<role>` is only offered
+where the runtime's catalog reports levels for the chosen model (`--reasoning judge=high` on the
+command line).
 
 The project config file is a JSON object with documented keys:
 
@@ -499,7 +530,11 @@ The project config file is a JSON object with documented keys:
 ```
 
 - `agent` must be one of the registered agent targets (`opencode`, `claude`, `codex`, `omp`, `commandcode`, `qwen`, `kimi`, `pi`, `cursor`, `devin`, `agy`, `mcode`, `mimo`).
-- `thinker` / `executor` are model strings (`provider/model`); `mode` is `auto` or `supervised`.
+- `thinker` / `executor` / `judge` are model strings (`provider/model`); `mode` is `auto` or `supervised`.
+- `agents` maps a role (`thinker`, `executor`, `judge`) to the runtime it runs on; a role that names
+  an unknown runtime is ignored so the run keeps its own agent instead of refusing to start.
+- `reasoning` maps a role to a thinking level; it is forwarded only to a runtime that reports the
+  model accepts one.
 - `profile` is `huginn` (default), `sdd`, `odd`, `rdd`, `strict-tdd`, `quality` or `lite`; an unrecognised value is dropped with a warning rather than failing the run.
 - A persisted `agent` naming a **removed** target (`gemini`, superseded by `agy`; `windsurf`, renamed to `devin`) is not fatal: it warns and falls back to PATH detection.
 - Unknown keys are preserved verbatim, so third-party tooling can keep its own settings alongside.
@@ -514,7 +549,12 @@ The `huginn config` command is the CLI surface for this layer:
 huginn config show [--project <path>] [--home <path>]
 
 # Persist to <project>/.huginn/config.json, or ~/.huginn/config.json with --global
-huginn config set [--thinker <m>] [--executor <m>] [--profile <id>] [--agent <id>] [--global] [--project <path>] [--home <path>]
+huginn config set [--thinker <m>] [--executor <m>] [--judge <m>] [--profile <id>] [--agent <id>] \
+                  [--thinker-agent <id>] [--executor-agent <id>] [--judge-agent <id>] \
+                  [--global] [--project <path>] [--home <path>]
+
+# Add a provider to the native runtime with a guided wizard (ADR-80)
+huginn config provider [--global] [--project <path>] [--home <path>]
 ```
 
 `set` requires at least one of `--thinker`/`--executor`/`--profile`; `--project`/`--home` override the paths
@@ -741,7 +781,9 @@ delimited as untrusted data), so a one-shot CLI still sees the conversation. `.h
 - **Interactive Model & Provider Selector (`ModelPickerModal`)**:
   - Launch with `--choose-model` flag: `huginn --choose-model` or `huginn live --choose-model`.
   - In-session slash commands:
-    - `/models` or bare `/model`: opens the interactive 3-step modal selector directly over the dashboard without interrupting chat context.
+    - `/models` or bare `/model`: opens the interactive model selector directly over the dashboard
+      without interrupting chat context: **thinker → executor → judge**, then the thinking level for
+      every role whose model reports one, then where to save it.
     - `/model <thinker> [executor]`: instantly changes the active models inline for the session (e.g. `/model anthropic/claude-3-7-sonnet opencode/gpt-5.1-codex`).
   - **3-Step Selector Modal**:
     1. **Step 1: Choose Thinker**: queries the active runtime's own catalog (`runtime.getModelCatalog()`), showing provider badges (`[Anthropic]`, `[OpenAI]`, `[Google]`, etc.), model names, and IDs with live search filtering. Only models the runtime can actually run are offered — OpenCode offers the models of its **connected** providers only (falling back to the `opencode models` CLI), Command Code, `omp` and `agy` parse their own CLI listings, and a runtime with no listing mechanism reports an honest empty catalog with the reason instead of a fabricated one. The loading, discovery-error and "no models discovered" states are distinct, and the empty state accepts a free-text id — there is no fallback model list.
@@ -764,6 +806,12 @@ delimited as untrusted data), so a one-shot CLI still sees the conversation. `.h
 - **Inline Command Palette**: typing `/` in an empty-or-partial input opens an autocomplete overlay directly beneath the input row — `↑`/`↓` (or `j`/`k` while the draft is exactly `/`) move the highlight, `Tab` accepts the highlighted command, `Enter` runs it, and `Esc` dismisses the overlay without aborting the session. Further typing filters by id/alias substring; accepting a command that takes arguments inserts its argument hint. These bindings take precedence over focus/scroll only while the overlay is open, and the palette is height-bounded (≤6 rows with `▲`/`▼` markers, shrinking on short terminals) so it can never push the frame off-screen.
 - **Rich Live Slash Commands**: a single command registry (`src/tui/commandRegistry.ts`) is the source of truth for dispatch, the palette and the `/help` cheat sheet (a drift-guard test keeps them in sync), so the UI can never advertise a command the dispatcher does not implement. The Live input bar intercepts any `/<…>` input before model dispatch, so typos are reported (``Unknown command "<cmd>" — type /help for the command reference.``) instead of being sent to the model as chat text. Available commands:
   - `/help`: opens the **cheat-sheet modal** (`HelpModal`) with every command, the navigation shortcuts, and the active agent/thinker/executor/project banner.
+  - `/provider`: opens the **provider wizard** (`ProviderWizardModal`) — add an endpoint to the
+    native runtime without editing `.huginn/config.json` by hand. It asks for the id, base URL,
+    wire format, authentication (`env` by default, so no secret is written), models, discovery and
+    context window; each answer is validated where it is typed, and the last step runs the **same**
+    validator the native loader applies before anything is written. `huginn config provider` does the
+    same from a shell.
   - `/agent`: opens the interactive **runtime picker** (`AgentPickerModal`) described above — only the runtimes installed here, alphabetically. `Enter` switches **and saves for the project**, `s` switches only for this session and `g` saves globally; `/agent <id>` hot-switches for the session (fails closed if the target binary is unavailable).
   - `/models` or `/model`: opens the interactive model picker; `/model <thinker> [executor]` sets both models inline for the session.
   - `/profile`: opens the **methodology-profile picker** (`ProfilePickerModal`) — every profile with its display name, one-line description and the active marker; `↑`/`↓` (or `j`/`k`) move, `Enter` applies it for the session, `p` also saves it to the project config and `g` globally, `Esc` cancels. `/profile <id>` sets one directly; an unknown id fails closed with the valid list and changes nothing. The console always says that the pipeline is chosen when a cycle starts, so a change applies to the **next** cycle.

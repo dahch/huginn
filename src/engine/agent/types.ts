@@ -13,6 +13,17 @@ export interface ModelInfo {
    * guesses would truncate a prompt nobody asked it to truncate.
    */
   contextWindow?: number;
+  /**
+   * The thinking-effort levels this model accepts, when the catalog can name them
+   * (ADR-80).
+   *
+   * Absent means "this model exposes no effort control, or the runtime does not
+   * know the names": offering a level a model would reject is worse than
+   * offering none, so the picker renders the control only when this is present
+   * and non-empty. The values are the provider's own ids (`low`, `medium`,
+   * `high`, `max`) and are passed through verbatim.
+   */
+  reasoningEfforts?: string[];
 }
 
 /**

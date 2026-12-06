@@ -356,6 +356,7 @@ const GENERIC_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: false,
   sessionResume: false,
   modelCatalog: "none",
+  reasoningEffort: false,
   structuredOutput: false,
   usageCost: false,
   mcpListing: false,

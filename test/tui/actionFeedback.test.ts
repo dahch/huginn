@@ -149,6 +149,8 @@ const DISPATCH: Record<string, string> = {
   // A bogus id exercises the fail-closed path, which acknowledges with a warning.
   "/profile": "/profile bogus-profile",
   "/model": "/model anthropic/claude-3-7-sonnet",
+  // Opens the provider wizard, which acknowledges by painting its own frame.
+  "/provider": "/provider",
   "/mcp": "/mcp",
   "/skills": "/skills audit",
   "/status": "/status",
@@ -272,7 +274,7 @@ describe("every command acknowledges itself (REQ-31 / AC-31.1)", () => {
     const cases: Array<[string, string, string]> = [
       ["/help", "Cheat sheet open", "Show this command cheat sheet"],
       ["/skills", "Skill browser open", "Available Skills"],
-      ["/model", "Model picker open", "MODEL SELECTOR · Step 1/3"],
+      ["/model", "Model picker open", "MODEL SELECTOR · Step 1"],
       ["/mcp", "MCP inspector open", "MCP SERVER INSPECTOR"],
     ];
 

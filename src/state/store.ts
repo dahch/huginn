@@ -48,6 +48,8 @@ export function freshState(opts: {
   adrPath: string;
   thinker: string;
   executor: string;
+  /** Blank/omitted means "the judge follows the executor" (ADR-80). */
+  judge?: string;
   mode: "auto" | "supervised";
 }): HarnessState {
   const now = new Date().toISOString();
@@ -57,7 +59,11 @@ export function freshState(opts: {
     planPath: opts.planPath,
     specPath: opts.specPath,
     adrPath: opts.adrPath,
-    models: { thinker: opts.thinker, executor: opts.executor },
+    models: {
+      thinker: opts.thinker,
+      executor: opts.executor,
+      ...(opts.judge ? { judge: opts.judge } : {}),
+    },
     mode: opts.mode,
     currentIteration: 1,
     currentPhase: "SPEC_AUDIT",

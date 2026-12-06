@@ -54,6 +54,13 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     takesArgs: true,
   },
   {
+    id: "/provider",
+    aliases: ["/provider", "/providers"],
+    description: "Add a provider to the native runtime with a guided wizard",
+    category: "config",
+    takesArgs: false,
+  },
+  {
     id: "/profile",
     aliases: ["/profile"],
     argHint: "[id]",

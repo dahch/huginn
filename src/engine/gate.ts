@@ -1,6 +1,7 @@
 import type { ModelRef, Verdict } from "./types";
 import type { RuntimeSession } from "./agent/port.js";
 import { parseAuditStatus } from "./steps/context";
+import { parseCorrectionPlan, type CorrectionPlan } from "./correctionPlan.js";
 
 const MAX_JUDGE_REPORT_LENGTH = 24000;
 const MAX_FALLBACK_SUMMARY_LENGTH = 500;
@@ -162,6 +163,15 @@ export interface JudgeOutput {
   status: Verdict;
   summary: string;
   actionItems: string[];
+  /**
+   * The structured corrections the judge decided on (ADR-80).
+   *
+   * `actionItems` stays: it is the older, flatter contract the fix prompts have
+   * always consumed, and a judge that only produced those must keep working. The
+   * plan is the richer form — the executor follows it item by item instead of
+   * re-interpreting the review.
+   */
+  correctionPlan?: CorrectionPlan;
   /** true when `status` came from structured output; false = heuristic fallback */
   parsed: boolean;
 }
@@ -203,10 +213,17 @@ export function normalizeJudgeOutput(v: unknown): JudgeOutput | null {
   const status = String(o.status ?? "").toLowerCase();
   const verdict: Verdict | undefined = status === "pass" || status === "warning" || status === "blocked" ? status : undefined;
   if (!verdict) return null;
+  const actionItems = Array.isArray(o.actionItems) ? o.actionItems.map((a) => String(a)) : [];
+  const plan = parseCorrectionPlan(v);
+  // A judge that emitted only a plan still handed the fixer its decisions: the
+  // flat list is derived from the plan rather than left empty (ADR-80).
+  const items =
+    actionItems.length > 0 ? actionItems : plan ? plan.steps.map((step) => step.action) : [];
   return {
     status: verdict,
     summary: String(o.summary ?? ""),
-    actionItems: Array.isArray(o.actionItems) ? o.actionItems.map((a) => String(a)) : [],
+    actionItems: items,
+    ...(plan ? { correctionPlan: plan } : {}),
     parsed: true,
   };
 }
@@ -218,6 +235,15 @@ export async function judgePhase(
   report: string,
   maxActionItems = 8,
   timeoutMs?: number,
+  /**
+   * The increment as the repository reports it (ADR-80).
+   *
+   * The judge role exists so a model *other than the author* decides what is
+   * wrong; that is only true if it reads the work itself. Passed in rather than
+   * collected here so this function stays a pure prompt builder with one
+   * transport call, and so the caller owns the bounding.
+   */
+  evidence?: string,
 ): Promise<JudgeOutput> {
   const truncated =
     report.length > MAX_JUDGE_REPORT_LENGTH
@@ -225,15 +251,19 @@ export async function judgePhase(
       : report;
   const text = `You are a strict validation judge for a development pipeline.
 
+You are also its JUDGE role: you decide what is wrong and how it must be corrected, and you never implement the correction yourself.
+${evidence && evidence.trim() !== "" ? `\n${evidence}\n\nThe report below is the author's account. Where it disagrees with the diff, the diff is the evidence: judge what the increment does, not what it says it does.` : ""}
+
 Classify the following "${phaseLabel}" execution report.
 
 Return ONLY a JSON object with EXACTLY this shape (no markdown fences, no extra text):
-{"status": "pass" | "warning" | "blocked", "summary": "<one or two sentences>", "actionItems": ["<specific actionable fix, if any>"]}
+{"status": "pass" | "warning" | "blocked", "summary": "<one or two sentences>", "actionItems": ["<specific actionable fix, if any>"], "correctionPlan": [{"action": "<the concrete change>", "files": ["<path>"], "verification": "<command or observable that proves it>"}]}
 
 Semantics:
 - "pass": no action required, safe to proceed.
 - "warning": non-blocking issues; may proceed but note them.
-- "blocked": blocking issues that MUST be fixed before proceeding. List up to ${maxActionItems} concrete actions.
+- "blocked": blocking issues that MUST be fixed before proceeding. List up to ${maxActionItems} concrete actions, and put them in "correctionPlan" as separate items the executor can carry out one by one.
+- "correctionPlan" is the operative part: one entry per correction, each naming the change and (when you can) the files and the proof. The executor follows it literally; it never re-interprets the prose above.
 
 Report:
 ---

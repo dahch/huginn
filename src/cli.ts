@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { resolveRoleAgents } from "./engine/roles";
 import chalk from "chalk";
 import {
   DEFAULT_EXECUTOR_MODEL,
@@ -10,6 +11,7 @@ import {
   resolveModelsFromConfig,
   type PermissionMode,
   type RunConfig,
+  type UserConfig,
 } from "./config";
 import { MAIN_PHASES, type PhaseName } from "./engine/types";
 import {
@@ -90,8 +92,16 @@ Examples:
 
 Common flags:
   --project <path>     target repository                          (default: cwd)
-  --thinker <model>    model that plans/fixes findings            (default: ${DEFAULT_THINKER_MODEL})
-  --executor <model>   model used for everything else             (default: ${DEFAULT_EXECUTOR_MODEL})
+  --thinker <model>    model that plans/orchestrates the cycle    (default: ${DEFAULT_THINKER_MODEL})
+  --executor <model>   model that implements and applies fixes    (default: ${DEFAULT_EXECUTOR_MODEL})
+  --judge <model>      model that reviews and decides corrections (default: the executor)
+  --reasoning <r>=<l>  thinking level per role, e.g. judge=high (repeatable; only where
+                       the runtime reports it)
+  --orchestrate        the thinker decides which read-only stages overlap
+  --no-orchestrate     keep the profile's concurrency policy
+  --thinker-agent <a>  runtime the thinker runs on (default: the run's own --agent)
+  --executor-agent <a> runtime the executor runs on (default: the run's own --agent)
+  --judge-agent <a>    runtime the judge runs on (default: the run's own --agent)
   --agent <target>     runtime: native (huginn owns the loop), opencode, claude, codex, …
   --tui | --headless   interactive dashboard vs stdout logs       (default: tui if TTY)
   --continue, -c       resume the latest live session             (live mode)
@@ -202,8 +212,10 @@ Git repository (run/plan/live):
 
 Required (run):
   --project <path>      git repo being built (must contain plan.md, spec.md, adr.md)  (default: cwd)
-  --thinker <m>         "thinking" model used to FIX findings (auditor + reviewer + any blocker)
-  --executor <m>        model used for everything else (execution, gates, docs, commits)
+  --thinker <m>         orchestrator: diagnoses blockers and plans corrections
+  --executor <m>        model that executes and applies fixes (execution, gates, docs, commits)
+  --judge <m>           model that reviews and decides what is wrong (REVIEW, SECURE_CHECK);
+                        defaults to the executor, which is where those phases ran before
 
 Required (plan):
   --project <path>      git repo where spec.md/adr.md/plan.md will be written
@@ -234,6 +246,9 @@ Optional:
   --sandbox             run each iteration in an isolated git worktree sandbox  (default)
   --no-sandbox          run iterations in place (disables worktree sandboxing)
   --no-verify           do not run the plan's Verification: commands before promotion
+  --orchestrate         let the thinker decide which read-only stages overlap, even when
+                        the profile leaves a single legal choice
+  --no-orchestrate      keep the profile's own concurrency policy (no thinker turn)
   --resume              resume from saved state; errors if no saved state exists
                         (an interrupted iteration restarts the step it stopped on,
                          in the sandbox it kept)
@@ -281,6 +296,8 @@ const BOOLEAN_FLAGS = new Set([
   "--sandbox",
   "--no-sandbox",
   "--no-verify",
+  "--orchestrate",
+  "--no-orchestrate",
   "--global",
   "--choose-model",
   "--skip-setup",
@@ -797,9 +814,10 @@ export async function main(argv: string[]): Promise<void> {
   );
   const permissions = resolvePermissions(args["--permissions"]);
   const layers = loadConfigLayers(projectPath);
-  const { thinker, executor } = resolveModelsFromConfig({
+  const { thinker, executor, judge } = resolveModelsFromConfig({
     flagThinker: typeof args["--thinker"] === "string" ? args["--thinker"] : undefined,
     flagExecutor: typeof args["--executor"] === "string" ? args["--executor"] : undefined,
+    flagJudge: typeof args["--judge"] === "string" ? args["--judge"] : undefined,
     projectConfig: layers.project,
     userConfig: layers.user,
   });
@@ -819,6 +837,8 @@ export async function main(argv: string[]): Promise<void> {
     adrPath: resolveTrackedDoc(projectPath, args["--adr"], "adr.md", "ADR.md"),
     thinker,
     executor,
+    judge,
+    reasoning: resolveReasoning(layers, args),
     agent: resolvedAgent,
     mode: args["--mode"] === "supervised" ? "supervised" : "auto",
     profile: resolveProfile(args["--profile"], layers.project.profile ?? layers.user.profile),
@@ -835,6 +855,20 @@ export async function main(argv: string[]): Promise<void> {
     chooseModel: Boolean(args["--choose-model"]),
     sandbox: !args["--no-sandbox"],
     verify: args["--no-verify"] ? false : (layers.project.verify ?? layers.user.verify) !== false,
+    roleAgents: resolveRoleAgents({
+      ...(typeof args["--thinker-agent"] === "string" ? { flagThinkerAgent: args["--thinker-agent"] } : {}),
+      ...(typeof args["--executor-agent"] === "string" ? { flagExecutorAgent: args["--executor-agent"] } : {}),
+      ...(typeof args["--judge-agent"] === "string" ? { flagJudgeAgent: args["--judge-agent"] } : {}),
+      projectConfig: layers.project,
+      userConfig: layers.user,
+    }),
+    // `--orchestrate` forces the thinker's decision even when the graph leaves a
+    // single legal overlap; `--no-orchestrate` keeps the profile's own policy.
+    orchestrate: args["--no-orchestrate"]
+      ? false
+      : args["--orchestrate"]
+        ? true
+        : undefined,
   };
 
   for (const [name, path] of [
@@ -869,7 +903,11 @@ export async function main(argv: string[]): Promise<void> {
       );
       process.exit(1);
     }
-    state = { ...existing, models: { thinker, executor }, mode: cfg.mode };
+    state = {
+      ...existing,
+      models: { thinker, executor, ...(judge ? { judge } : {}) },
+      mode: cfg.mode,
+    };
   }
 
   const bannerInfo: BannerInfo = {
@@ -1059,9 +1097,10 @@ export async function runPromote(args: ParsedArgs): Promise<number> {
 
   const permissions = resolvePermissions(args["--permissions"]);
   const layers = loadConfigLayers(projectPath);
-  const { thinker, executor } = resolveModelsFromConfig({
+  const { thinker, executor, judge } = resolveModelsFromConfig({
     flagThinker: typeof args["--thinker"] === "string" ? args["--thinker"] : undefined,
     flagExecutor: typeof args["--executor"] === "string" ? args["--executor"] : undefined,
+    flagJudge: typeof args["--judge"] === "string" ? args["--judge"] : undefined,
     projectConfig: layers.project,
     userConfig: layers.user,
   });
@@ -1078,6 +1117,8 @@ export async function runPromote(args: ParsedArgs): Promise<number> {
     adrPath: resolveTrackedDoc(projectPath, args["--adr"], "adr.md", "ADR.md"),
     thinker,
     executor,
+    judge,
+    reasoning: resolveReasoning(layers, args),
     agent: resolvedAgent,
     mode: "auto",
     profile: resolveProfile(args["--profile"], layers.project.profile ?? layers.user.profile),
@@ -1091,6 +1132,20 @@ export async function runPromote(args: ParsedArgs): Promise<number> {
     phaseTimeoutMs: num(args["--phase-timeout"], 20 * 60 * 1000),
     sandbox: true,
     verify: args["--no-verify"] ? false : (layers.project.verify ?? layers.user.verify) !== false,
+    roleAgents: resolveRoleAgents({
+      ...(typeof args["--thinker-agent"] === "string" ? { flagThinkerAgent: args["--thinker-agent"] } : {}),
+      ...(typeof args["--executor-agent"] === "string" ? { flagExecutorAgent: args["--executor-agent"] } : {}),
+      ...(typeof args["--judge-agent"] === "string" ? { flagJudgeAgent: args["--judge-agent"] } : {}),
+      projectConfig: layers.project,
+      userConfig: layers.user,
+    }),
+    // `--orchestrate` forces the thinker's decision even when the graph leaves a
+    // single legal overlap; `--no-orchestrate` keeps the profile's own policy.
+    orchestrate: args["--no-orchestrate"]
+      ? false
+      : args["--orchestrate"]
+        ? true
+        : undefined,
   };
 
   let runtime: RuntimePort | undefined;
@@ -1352,11 +1407,13 @@ async function runLive(args: ParsedArgs, ideaOverride?: string): Promise<void> {
   const modelSources = describeModelSources({
     flagThinker: typeof args["--thinker"] === "string" ? args["--thinker"] : undefined,
     flagExecutor: typeof args["--executor"] === "string" ? args["--executor"] : undefined,
+    flagJudge: typeof args["--judge"] === "string" ? args["--judge"] : undefined,
     projectConfig: layers.project,
     userConfig: layers.user,
   });
   const thinker = modelSources.thinker.value;
   const executor = modelSources.executor.value;
+  const judge = modelSources.judge.value;
   ensureGitRepositoryOrExit(projectPath, args);
 
   const promptFile =
@@ -1388,6 +1445,8 @@ async function runLive(args: ParsedArgs, ideaOverride?: string): Promise<void> {
     adrPath: resolveTrackedDoc(projectPath, args["--adr"], "adr.md", "ADR.md"),
     thinker,
     executor,
+    judge,
+    reasoning: resolveReasoning(layers, args),
     agent: resolvedAgent,
     mode: args["--mode"] === "supervised" ? "supervised" : "auto",
     profile: resolveProfile(args["--profile"], layers.project.profile ?? layers.user.profile),
@@ -1404,6 +1463,20 @@ async function runLive(args: ParsedArgs, ideaOverride?: string): Promise<void> {
     chooseModel: Boolean(args["--choose-model"]),
     sandbox: !args["--no-sandbox"],
     verify: args["--no-verify"] ? false : (layers.project.verify ?? layers.user.verify) !== false,
+    roleAgents: resolveRoleAgents({
+      ...(typeof args["--thinker-agent"] === "string" ? { flagThinkerAgent: args["--thinker-agent"] } : {}),
+      ...(typeof args["--executor-agent"] === "string" ? { flagExecutorAgent: args["--executor-agent"] } : {}),
+      ...(typeof args["--judge-agent"] === "string" ? { flagJudgeAgent: args["--judge-agent"] } : {}),
+      projectConfig: layers.project,
+      userConfig: layers.user,
+    }),
+    // `--orchestrate` forces the thinker's decision even when the graph leaves a
+    // single legal overlap; `--no-orchestrate` keeps the profile's own policy.
+    orchestrate: args["--no-orchestrate"]
+      ? false
+      : args["--orchestrate"]
+        ? true
+        : undefined,
   };
 
   if (!cfg.tui) {
@@ -1544,6 +1617,47 @@ function resolveCommit(
   if (raw === "agent" || raw === "deterministic") return raw;
   console.error(`Invalid --commit "${String(flag)}". Valid: agent, deterministic`);
   process.exit(1);
+}
+
+/**
+ * The per-role thinking effort, as `--reasoning <role>=<level>` or the config
+ * layer.
+ *
+ * The flag is a repeatable `role=level` pair rather than three flags, because the
+ * roles share one vocabulary and a typo in `--reasoning judge=hihg` should name the
+ * role it belongs to. A bad pair fails closed: silently dropping it would run a
+ * model at a level the user did not choose.
+ */
+function resolveReasoning(
+  layers: { project: UserConfig; user: UserConfig },
+  args: Record<string, unknown>,
+): Partial<Record<"thinker" | "executor" | "judge", string>> {
+  const fromConfig: Partial<Record<"thinker" | "executor" | "judge", string>> = {
+    ...(layers.user.reasoning ?? {}),
+    ...(layers.project.reasoning ?? {}),
+  };
+  const raw = args["--reasoning"];
+  if (raw === undefined) return fromConfig;
+  const pairs = Array.isArray(raw) ? raw : [raw];
+  const out = { ...fromConfig };
+  for (const pair of pairs) {
+    const text = typeof pair === "string" ? pair.trim() : "";
+    const at = text.indexOf("=");
+    const role = at > 0 ? text.slice(0, at).trim().toLowerCase() : "";
+    const level = at > 0 ? text.slice(at + 1).trim() : "";
+    if (role !== "thinker" && role !== "executor" && role !== "judge") {
+      console.error(
+        `Invalid --reasoning "${text}". Expected <role>=<level> with role in [thinker, executor, judge]`,
+      );
+      process.exit(1);
+    }
+    if (level === "") {
+      console.error(`Invalid --reasoning "${text}". The level must not be empty.`);
+      process.exit(1);
+    }
+    out[role] = level;
+  }
+  return out;
 }
 
 /** Resolve `--profile`, failing closed on an unknown id (AC-36.2/AC-36.6). */

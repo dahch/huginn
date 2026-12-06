@@ -33,5 +33,11 @@ canonical `SPEC.md` ones.
 | `src/engine/agent/drivers/native.ts`, `src/engine/agent/native/` | ADR-77: huginn's own loop, its toolset, byte-bounded fs helpers, and the provider table |
 | `src/engine/policy.ts` | ADR-77: the tool-call policy (containment, read-only phases, command denylist, budget) |
 | `src/engine/verdict.ts` | ADR-77: structured verdicts and the Muninn memory hook |
-| `src/engine/agent/native/provider.ts` | ADR-79: configured providers, model discovery, context-window capture |
+| `src/engine/agent/native/provider.ts` | ADR-79: configured providers, model discovery, context-window capture; ADR-80: thinking-effort levels and request fields |
+| `src/engine/modelRouter.ts`, `src/engine/roles.ts` | ADR-80: the three roles, and the (agent) each one runs on |
+| `src/engine/correctionPlan.ts` | ADR-80: the judge's structured correction plan, parsed and rendered for the executor |
+| `src/engine/judgeContext.ts` | ADR-80: the worktree diff and changed files the judge reads for itself |
+| `src/engine/orchestrator.ts`, `src/engine/phaseGraph.ts` | ADR-80: which read-only stages may overlap, and the constrained choice the thinker answers |
+| `src/engine/streamRedact.ts` | ADR-80: keeps the question protocol out of the live stream |
+| `src/tui/providerForm.ts`, `src/tui/ProviderWizardModal.tsx` | ADR-80: the provider wizard, validated against the native loader |
 | `src/update.ts` | background version check (no numbered requirement) |

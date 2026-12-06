@@ -72,6 +72,8 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: true,
   sessionResume: true,
   modelCatalog: "dynamic",
+  // The provider catalog reports per-model effort levels; the SDK forwards them.
+  reasoningEffort: true,
   structuredOutput: false,
   usageCost: true,
   mcpListing: true,
