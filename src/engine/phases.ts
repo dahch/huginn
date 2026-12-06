@@ -31,7 +31,8 @@ import {
   validateStepPrompt,
   parseAuditStatus,
 } from "./steps/index.js";
-import { parseSpecAuditVerdict } from "./gate";
+import { extractJson, parseSpecAuditVerdict } from "./gate";
+import { normalizeStructuredVerdict } from "./verdict";
 import { formatVerificationReport, runVerification } from "./verify.js";
 import type { Verdict } from "./types";
 
@@ -381,8 +382,18 @@ export function computeValidateVerdict(report: string): GateVerdict {
   if (report.trim() === "") return "blocked";
   const fidelity = parseFidelityVerdict(report);
   const audit = parseAuditStatus(report);
-  if (fidelity === null || audit === null || audit === "skipped") return "blocked";
-  return severest(fidelity, audit);
+  // A native runtime answers in the schema, so its report carries one JSON object
+  // instead of the two marker lines (ADR-77). It is read here, and only ever
+  // *escalates*: a structured verdict that says `blocked` wins over two green
+  // lines, while a `pass` cannot rescue a report whose markers are missing. The
+  // gate must never become more permissive on the structured path.
+  const structured = normalizeStructuredVerdict(extractJson(report));
+  const structuredVerdict: GateVerdict | null =
+    structured && structured.verdict !== "skipped" ? structured.verdict : null;
+  if (fidelity === null || audit === null || audit === "skipped") {
+    return structuredVerdict === "blocked" ? "blocked" : structuredVerdict ?? "blocked";
+  }
+  return severest(severest(fidelity, audit), structuredVerdict ?? "pass");
 }
 
 /**

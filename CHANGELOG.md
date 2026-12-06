@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added
+
+- **A runtime that owns its loop, for the three things a hosted agent cannot give you.** `--agent native`
+  (ADR-77) executes the phase on huginn's own in-process loop over `@strands-agents/sdk` 1.28.0, behind the
+  `RuntimePort` the six guest drivers already implement, with the pipeline untouched. What that buys:
+  **containment** — `src/engine/policy.ts` decides every tool call before it runs, so a path outside the
+  worktree (including one reached through a planted symlink) is refused rather than reported afterwards, and
+  the read-only phases refuse the write tools outright; **context** — Muninn retrieval becomes a call huginn
+  makes before a model turn instead of an MCP server every agent has to be configured for; and **evidence** —
+  the receipt grows to `version: 3` with a `tools` block naming every call, its outcome, the phase and the
+  rule that refused it, which `huginn report` prints as a third lane with denials first. The gate phases now
+  answer in a `zod` schema the SDK enforces, so a verdict is a field instead of a paragraph parsed by regex
+  (the prose parsers stay as the guest fallback). `--permissions ask` and `deny` are honoured through an
+  intervention handler that asks the decision broker before a write or a command, and fails closed when the
+  answer does not come. Verified end to end on a local Ollama model (a whole `lite` iteration, 9 tool calls,
+  19,228/1,247 tokens, `bun test` green in VERIFY, deterministic commit) and against the same conformance
+  suite as the other drivers (12/12). **Not the default**: the hosted agents still carry model-specific
+  prompt and tool tuning this loop does not reproduce, so `native` stays opt-in until it wins the 59-cell
+  bank; [RUNTIMES.md](RUNTIMES.md) states that limit next to the capability table.
+- **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
+  tool budget. A malformed file stops the runtime with the parse error instead of running with fewer rules
+  than were written.
+- **A runtime catalog that discovers local models.** `huginn runtime list --check` and the model picker now
+  ask a local OpenAI-compatible server (`ollama`'s `/v1/models`, with a 1.5 s bound) what it actually serves,
+  so the native runtime lists the models that exist instead of a hardcoded guess.
+
 ### Documentation
 
 - **The repository gets a door, and a filter.** Engineering is not discovered through a README: it is

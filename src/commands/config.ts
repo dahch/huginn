@@ -27,8 +27,8 @@ import {
   profileSpec,
   type ProfileName,
 } from "../engine/profiles.js";
-import { isAgentTarget } from "../engine/agent/registry.js";
-import { AGENT_TARGETS } from "../agents/integrator.js";
+import { isAgentTarget, isRuntimeSelection } from "../engine/agent/registry.js";
+import { AGENT_TARGETS, runtimeSelectionList } from "../agents/integrator.js";
 
 export function printConfigUsage(): void {
   console.log(`huginn config — Persistent model, profile and runtime configuration
@@ -117,8 +117,8 @@ export async function handleConfigCommand(
     // Only the *persisted* layers are described here; detection happens at launch
     // and needs PATH, so claiming a resolved runtime from this command would lie.
     const persistedAgent =
-      (isAgentTarget(layers.project.agent ?? "") && layers.project.agent) ||
-      (isAgentTarget(layers.user.agent ?? "") && layers.user.agent) ||
+      (isRuntimeSelection(layers.project.agent ?? "") && layers.project.agent) ||
+      (isRuntimeSelection(layers.user.agent ?? "") && layers.user.agent) ||
       undefined;
     const agentSource = persistedAgent
       ? layers.project.agent === persistedAgent
@@ -176,8 +176,8 @@ export async function handleConfigCommand(
     if (rawAgent !== undefined) {
       provided = true;
       const candidate = typeof rawAgent === "string" ? rawAgent.trim().toLowerCase() : "";
-      if (!isAgentTarget(candidate)) {
-        console.error(chalk.red(`Error: --agent must be one of [${AGENT_TARGETS.join(", ")}].`));
+      if (!isRuntimeSelection(candidate)) {
+        console.error(chalk.red(`Error: --agent must be one of [${runtimeSelectionList().join(", ")}].`));
         printConfigUsage();
         process.exitCode = 1;
         return;

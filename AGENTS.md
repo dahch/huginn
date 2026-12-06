@@ -242,8 +242,10 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
 ## 5. Runtime requirements
 
 1. **Bun** (the bin is `#!/usr/bin/env bun`; the bundle is Bun-target).
-2. **An agent CLI on `$PATH`** — huginn has 13 **provisioning targets** but only six supported
-   **runtimes** (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`); `generic` still exists as a deprecated bridge
+2. **An agent CLI on `$PATH` — or none at all, with `--agent native`.** huginn has 13 **provisioning
+   targets** and seven **runtimes**: `native` (huginn's own loop, ADR-77, needs a provider credential
+   rather than a CLI) plus the six guest runtimes (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`).
+   `generic` still exists as a deprecated bridge
    for the seven CLI-only targets and is not part of the support contract
    ([RUNTIMES.md](RUNTIMES.md)). `opencode` is the default; `opencode`, `claude`, `qwen` and `kimi` answer
    `--permissions ask|deny` through their own channel; `codex` is a `gate` (a policy fixed at
@@ -272,6 +274,20 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
 > promises nothing. A capability table is a claim, so `scripts/probe-runtimes.ts --prompt` reproduces
 > the per-agent evidence (and `huginn runtime list --check` prints the declarations).
 
+**`native` is the one runtime huginn owns (ADR-77).** It is not a provisioning target — there is no CLI to
+install and no MCP file to write — so it lives in `RUNTIME_IDS` and in `RuntimeSelection` (the union a user
+may name in `--agent` or persist in `agent`), never in `AGENT_TARGETS`. Its loop runs
+`@strands-agents/sdk` in process; `src/engine/policy.ts` decides every tool call before it executes
+(workspace containment through `realpathSync`, read-only phases, a command denylist, protected paths, a
+per-phase budget), `src/engine/agent/native/tools.ts` is the only door to the filesystem and the shell, and
+`src/engine/agent/native/fs.ts` bounds what a tool may return. Gate phases get a `zod` schema
+(`src/engine/verdict.ts`), so their verdict is a validated field; the prose parsers in `gate.ts` remain the
+guest fallback and must never be loosened. The driver reports `toolLedger()`/`toolPolicy()`, which the engine
+collects per phase into `IterationReceipt.version: 3` (`tools` block); **absent** means "no ledger", never
+"no calls". `.huginn/policy.json` adds rules and a budget, and a malformed one makes the runtime refuse to
+start. It is **not the default**: it must win the 59-cell bank before it replaces the guests
+([RUNTIMES.md](RUNTIMES.md), "Not measured yet").
+
 `src/engine/agent/port.ts` is the driver-neutral contract the cycle is moving onto: a `RuntimeId`
 (defined in `src/agents/integrator.ts` next to the provisioning targets), a `RuntimeCapabilities`
 record, `isAvailable()`, `listModels()`, `resolveModel()` and `createSession()` →
@@ -279,13 +295,14 @@ record, `isAvailable()`, `listModels()`, `resolveModel()` and `createSession()` 
 `interrupt()`, idempotent `close()`).
 
 M4b split the two concepts. `ProvisioningTarget` (`AgentTarget`) is where `setup`/`doctor`
-register Muninn — 13 values, unchanged. `RuntimeId` is what executes the cycle — seven values
-(`pi`, `opencode`, `codex`, `claude`, `qwen`, `kimi`, `generic`), mapped by `runtimeIdForTarget()`. The engines no
+register Muninn — 13 values, unchanged. `RuntimeId` is what executes the cycle — eight values
+(`native`, `pi`, `opencode`, `codex`, `claude`, `qwen`, `kimi`, `generic`); the seven guest values are mapped
+by `runtimeIdForTarget()`, and `native` has no target to map because huginn owns it. The engines no
 longer touch `IAgentRuntime`; that interface survives as the CLI-shaped adapter contract behind
 `getAgentRuntime` and as the input `asRuntimePort` bridges.
 
-`getRuntimePort()` returns the native driver for `pi`, `codex`, `claude`, `qwen`, `kimi` and
-`opencode`, or a bridged configured generic adapter for every other target.
+`getRuntimePort()` returns huginn's own driver for `native`, the SDK driver for `pi`, `codex`, `claude`,
+`qwen`, `kimi` and `opencode`, or a bridged configured generic adapter for every other target.
 `getGenericRuntimePort()` is the `generic` catalog entry used by `huginn runtime list` (it probes
 whether any generic-target CLI is installed; `createSession` there says it needs a concrete target).
 `pi` is the first driver implemented natively (`drivers/pi-sdk.ts`): it runs `createAgentSession()`

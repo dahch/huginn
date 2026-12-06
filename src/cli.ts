@@ -92,7 +92,7 @@ Common flags:
   --project <path>     target repository                          (default: cwd)
   --thinker <model>    model that plans/fixes findings            (default: ${DEFAULT_THINKER_MODEL})
   --executor <model>   model used for everything else             (default: ${DEFAULT_EXECUTOR_MODEL})
-  --agent <target>     agent runtime: opencode, claude, codex, omp, …
+  --agent <target>     runtime: native (huginn owns the loop), opencode, claude, codex, …
   --tui | --headless   interactive dashboard vs stdout logs       (default: tui if TTY)
   --continue, -c       resume the latest live session             (live mode)
   --session <id>       resume the live session with this id       (live mode)
@@ -246,7 +246,8 @@ Optional:
   --port <n>            port for the opencode server  (default: free port)
   --server-timeout <ms> server startup timeout  (default: 60000)
   --phase-timeout <ms>  hard deadline per phase step (0 disables)  (default: 1200000, 20 min)
-  --agent <target>      target agent runtime (opencode, claude, codex, omp, etc.)
+  --agent <target>      runtime that executes the cycle: native (huginn owns the loop,
+                        ADR-77) or a guest agent (opencode, claude, codex, omp, …)
   --choose-model        open the interactive model selector on startup
 `;
 }
@@ -915,7 +916,7 @@ export async function main(argv: string[]): Promise<void> {
 
   if (cfg.port === 0) cfg.port = await getFreePort();
 
-  const runtime = getEnginePort(resolvedAgent as AgentTarget, {
+  const runtime = getEnginePort(resolvedAgent, {
     projectPath,
     port: cfg.port,
     serverTimeoutMs: cfg.serverTimeoutMs,
@@ -1097,7 +1098,7 @@ export async function runPromote(args: ParsedArgs): Promise<number> {
     // Only the assisted repair prompts an agent; the deterministic retry opens no
     // session and therefore starts no runtime.
     if (cfg.port === 0) cfg.port = await getFreePort();
-    runtime = getEnginePort(resolvedAgent as AgentTarget, {
+    runtime = getEnginePort(resolvedAgent, {
       projectPath,
       port: cfg.port,
       serverTimeoutMs: cfg.serverTimeoutMs,
@@ -1424,7 +1425,7 @@ async function runLive(args: ParsedArgs, ideaOverride?: string): Promise<void> {
 
   if (cfg.port === 0) cfg.port = await getFreePort();
 
-  const runtime = getEnginePort(resolvedAgent as AgentTarget, {
+  const runtime = getEnginePort(resolvedAgent, {
     projectPath,
     port: cfg.port,
     serverTimeoutMs: cfg.serverTimeoutMs,

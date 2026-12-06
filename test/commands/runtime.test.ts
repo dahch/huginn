@@ -34,8 +34,9 @@ describe("huginn runtime list", () => {
     const getPort = vi.fn((_id: RuntimeId) => port());
     silent();
     await handleRuntimeCommand("list", {}, { getPort });
-    expect(getPort).toHaveBeenCalledTimes(7);
+    expect(getPort).toHaveBeenCalledTimes(8);
     expect(getPort.mock.calls.map((c) => c[0])).toEqual([
+      "native",
       "pi",
       "codex",
       "claude",

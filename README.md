@@ -30,9 +30,18 @@ written down and enforced by a program. If you want the reasoning before the man
 - **Recoverable by construction.** State lives on disk (`.harness/state.json`, `.huginn/receipts/`), so
   `huginn run` resumes the step it was on inside the worktree it kept, and a failed integration keeps its
   branch for `huginn promote --retry`.
-- **One cycle, every agent.** Six SDK-backed runtimes (opencode, Claude Code, Codex, Pi, Qwen, Kimi) and the
-  CLI-only targets behind one port; huginn composes the step prompts itself, so there are no subagents or
-  slash commands to install and a global install behaves like a source checkout.
+- **One cycle, and a loop of its own.** `--agent native` runs the phase on huginn's own in-process agent loop
+  (ADR-77), where the tool policy refuses a write outside the worktree *before* it happens and the receipt
+  records every call. Six SDK-backed guest runtimes (opencode, Claude Code, Codex, Pi, Qwen, Kimi) plus the
+  CLI-only targets stay behind the same port, for anyone whose subscription is flat-rate; huginn composes the
+  step prompts itself, so there are no subagents or slash commands to install and a global install behaves
+  like a source checkout.
+
+**The native loop is not the default yet, on purpose.** It is faster to give up control than to earn it: the
+hosted agents carry model-specific prompt and tool tuning this loop does not reproduce, so `native` stays an
+opt-in until it beats them on the 59-cell bank. Its containment is also exact about its limits — the tool
+layer refuses what escapes the worktree, and the receipt says so, while a write through `run_command` is still
+the shell's business. [RUNTIMES.md](RUNTIMES.md) states both halves.
 
 **What it costs — measured, not asserted.** On a 59-cell bench against a direct agent prompt on the same
 tasks, huginn solved **42/42** where the plain agent solved **36/42**, and carried **4/4** of the spec's latent

@@ -2506,3 +2506,98 @@ avoids. They are ordered by how central the decision is to the design.
     exclusion is untracked-only — that asymmetry must be preserved by any future change here — and the
     scrub adds one `chore(iter-N): drop sandbox artifacts` commit to a branch, which shows up in
     `git log` of a promoted iteration (by design: it is a real change).
+
+## ADR-77: huginn owns the agent loop behind the RuntimePort, and the six hosted agents become guests
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: `RuntimePort` (ADR-21) made huginn agent-agnostic, and the price of that
+  abstraction is now visible in `RUNTIMES.md`. Six drivers, ~7,600 lines and ~6,500 lines of
+  tests exist to translate six dialects of "what can I promise": `codex` has no abort, no
+  streaming, no approvals and no catalog; `pi` exposes no permission API at all; `qwen`, `kimi`
+  and `claude` are verified by contract, not against a provider; `opencode` is the only complete
+  one and its v2 migration is still in progress. Every capability a driver cannot honour is
+  either `false` on the port or fails closed, which is honest and useless in equal measure.
+  Three things huginn can never do while the loop belongs to somebody else, and each is a
+  documented gap rather than an oversight:
+  1. **Containment.** ADR-75 states it plainly: `--sandbox` points the agent at a worktree, and
+     "a write outside it is reported, not prevented" — with an in-process runtime there is not
+     even a command log. `homeGuard` exists to report what it cannot stop.
+  2. **Context.** Muninn is the context engine (ADR-58), but it reaches an agent as an MCP server
+     that every provisioning target must be configured for, and a subprocess runtime gives huginn
+     no client at all. Whether memory is consulted is the agent's decision.
+  3. **Evidence.** The receipt can say which phases ran and which commits exist. It cannot say
+     which files were read, which commands were executed, or which of the agent's attempts was
+     refused, because nobody inside the loop was keeping that list.
+- **Decision**: implement a **native runtime** (`RuntimeId: "native"`, `src/engine/agent/drivers/
+  native.ts`) that owns the loop in process on `@strands-agents/sdk` 1.28.0, and register it on
+  the *same* `RuntimePort` the guest drivers implement. The pipeline is untouched: ADR-1's
+  `STEP_BY_PHASE`, ADR-3's fail-closed gates and ADR-59's deterministic `VERIFY`/`COMMIT_ALL`
+  remain the only thing that decides whether an iteration passes. What changes is who executes a
+  phase's instruction:
+  1. **The policy is a gate, not an advisory.** `src/engine/policy.ts` decides every tool call
+     before it runs: paths must resolve inside the workspace (lexically *and* through
+     `realpathSync`, so a planted symlink is refused), a read-only phase refuses the write tools
+     outright, and a command denylist refuses privilege escalation, recursive deletes outside the
+     workspace, downloaded scripts piped into a shell, `git push`, the git commands that discard
+     the iteration's work, and `chmod 777`. A write to `.git/hooks/`, `.git/config`, `.harness/` or
+     `.huginn/state.json` is refused too: a hook is content the next `git` command executes, and the
+     state file is what the engine reads back to decide a resume is safe. `.huginn/policy.json` can add rules and a per-phase
+     call budget; a malformed file makes the runtime refuse to start rather than run with fewer
+     rules than the user wrote.
+  2. **The tool set is huginn's, and it is small.** `read_file`, `write_file`, `edit_file`,
+     `list_dir`, `search_files`, `run_command`. `run_command` reuses the bounded, hardened runner
+     `verify.ts` already uses (64 KiB capture, process-group kill on timeout, signal-vs-exit
+     distinction), so a crash is never mistaken for a failing test. Every call — allowed, failed
+     or denied — lands in a ledger.
+  3. **Verdicts become fields.** The four gate phases pass a `zod` schema as
+     `structuredOutputSchema`, which the SDK converts into a forced tool call and validates; a
+     plain-text answer is retried rather than believed. `src/engine/verdict.ts` maps the answer
+     onto the engine's existing `Verdict` vocabulary and downgrades a `pass` that carries
+     findings to `warning`. The prose parsers stay for guest runtimes and as the fallback, so
+     nothing gets more permissive.
+  4. **Retrieval is a call, not an integration.** Before a model call the driver asks Muninn for
+     a bounded block (4 KiB, wrapped as untrusted data per ADR-41) and prepends it; a failure
+     returns no block and never fails a phase. The MCP server remains for the guests.
+  5. **The receipt grows a third lane.** `IterationReceipt.version: 3` adds `tools: {
+     workspaceRoot, rules, calls[], counts }`. The block is **absent**, not empty, when a runtime
+     has no ledger, so "no calls" and "no ledger" stay distinguishable; `huginn report` prints it
+     as "hecho — el agente lo ejecutó" with denials sorted first. When a ledger exists,
+     `unprovenClaims` drops the "no receipt proves the agent stayed inside the worktree" line —
+     that claim is true of a guest and false of a run whose every write went through the gate.
+  6. **Permissions are real.** `--permissions ask` registers an `InterventionHandler` that asks
+     the engine's decision broker before `write_file`/`edit_file`/`run_command`;
+     `--permissions deny` refuses without asking; `onError: "deny"` makes an unanswered
+     permission a refusal. Reads are never asked about, because a mode that taxes every `read_file`
+     is a mode nobody leaves on.
+- **Alternatives rejected**:
+  - *Keep consuming agents only (status quo)* — it is defensible, and it is why the pricing is
+    flat, but the three gaps above are structural rather than unfixed, and each new runtime adds
+    ~1,250 lines of driver plus ~1,000 of tests to a maintenance surface that already carries six.
+  - *Delete the guest drivers and keep only the native one* — it throws away the only way to run
+    huginn on a flat-rate subscription (Claude Code, Codex), and it removes the reference
+    implementation the native loop has to be measured against. The bank in
+    `docs/DECISION-2026-11.md` is the judge, and it needs both sides to run.
+  - *Turn the phases into tools the model calls ("huginn as an agent")* — the model would decide
+    whether to audit, and ADR-3's fail-closed gate would become a suggestion. `SPEC_AUDIT` is the
+    phase that proves the contract; a model that can skip it deletes the product.
+  - *Build the loop from scratch without an SDK* — the loop is the cheap part; the tool schema
+    derivation, structured-output retry machinery, intervention ordering and hook taxonomy are
+    the expensive part, and `@strands-agents/sdk` is 1.x with a strict semver policy and an
+    Apache-2.0 licence. Imported lazily, so a run that never selects `native` pays nothing.
+- **Consequences**:
+  - *Positive*: a write outside the worktree is now refused before it happens and recorded when
+    it is refused; the receipt states what the agent did, not only what the engine checked; memory
+    is a hook instead of a per-agent installation; verdicts are fields instead of 80 lines of
+    regex with negation heuristics; and one loop replaces six dialects for the paths that matter,
+    with the guests retained for subscription users.
+  - *Negative*: the native runtime is **worse at coding than Claude Code or Codex today**, because
+    the model-specific prompt and tool tuning those products carry is not reproduced here. That is
+    a measurement question, not a belief: the 59-cell bank must be run with `--agent native`
+    before it becomes the documented default, and until it wins the guests stay listed and
+    supported. The second cost is billing: a native run pays per token, where a guest run often
+    rides a flat subscription, which is why `--profile lite`, a cheap model per phase
+    (`modelRouter`) and the vendor's prompt caching are part of the feature rather than advice.
+  - *Neutral*: `native` is a runtime without a provisioning row. It is not in `AGENT_TARGETS`,
+    `huginn setup` writes nothing for it, and `RuntimeSelection` (thirteen provisioning targets
+    plus `native`) is the union a user may name in `--agent` or persist in `agent`.

@@ -11,7 +11,12 @@ and conflating them is how a target without a driver came to look supported.
 
 ## The rule
 
-Only agents with a **real SDK** are kept as runtimes. A CLI wrapped in a
+**One runtime is huginn's own.** `native` owns the loop in process (ADR-77), so its
+tool policy, its context retrieval and its per-call receipt ledger are huginn's
+code rather than a promise a vendor makes. Every other runtime is a **guest**: it
+executes the cycle, and huginn records what it could learn about it.
+
+Only agents with a **real SDK** are kept as guest runtimes. A CLI wrapped in a
 subprocess is not a runtime: it cannot report events, cannot answer a
 permission, cannot resume, and every capability is a guess. The `generic` bridge
 still exists for the seven CLI-only targets and is **deprecated**: it runs, but it
@@ -19,8 +24,9 @@ promises nothing beyond "a prompt went in and text came out".
 
 ## Supported runtimes
 
-| Runtime | SDK | Declared capabilities | Verified here (2026-11-14) |
+| Runtime | SDK | Declared capabilities | Verified here |
 |---|---|---|---|
+| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, interrupt, static catalog | **verified end to end on 2026-12-06 against Ollama** (`ollama/lfm3:homelab`): a whole `lite` iteration — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 with `usage` (19,228 in / 1,247 out) and the ledger. The policy refused writes to `/tmp/…` chosen by a real model (`path-outside-workspace`), and gate phases answered in the schema (`blocked` + findings). Conformance (12/12) and 50 focused unit cases pass. **Not verified**: paid providers (Anthropic/OpenAI/Google/Bedrock) and the model-quality bank — see "Not measured yet" |
 | `pi` | `@earendil-works/pi-coding-agent` 1.5.2, in-process | history, interrupt, dynamic catalog, MCP listing | **one turn works with an explicit model** (`commandcode/deepseek/deepseek-v4.1-flash` → `pong`). The SDK does **not** enumerate the providers declared in `~/.pi/agent/models.json`, so the catalog is empty and availability carries a note instead of a refusal |
 | `codex` | `@openai/codex-sdk` 0.169.0 | history, **permissions: gate** | **one turn works out of the box** (`pong` in 4.1 s). No abort, no streaming, no approvals, no catalog |
 | `qwen` | `@qwen-code/sdk` 0.1.33 (bundles its CLI) | history, interrupt, interactive permissions | **driver verified by contract + conformance, provider not verified here.** The SDK loads, but a real turn returns `401 Invalid 'Authorization' header or token` on this machine: there are no Qwen credentials configured. That message now reaches the caller verbatim instead of collapsing into "qwen failed" |
@@ -53,6 +59,83 @@ also maps those frames into the console sink, so streaming is real on v2.
 Still open on this runtime: permissions and questions were not exercised against
 v2 (the response helper still uses the SDK's path), and a v1 server keeps the
 blocking prompt through the same code with no password.
+
+## The guest runtimes
+
+Everything below applies to a runtime that is **not** `native`. The difference is
+not cosmetic: a guest keeps its own conversation, its own tools and its own
+permission surface, so `filesystemIsolation` is `worktree` (pointed, not
+contained) and the receipt carries no tool ledger.
+
+| Guest | What huginn can promise about it |
+|---|---|
+| `opencode`, `pi`, `claude`, `codex`, `qwen`, `kimi` | the SDK-backed drivers; see the table above |
+| `generic` | deprecated CLI bridge for the seven CLI-only provisioning targets |
+
+## Using the native runtime
+
+```sh
+# credential for whatever provider you point it at
+export ANTHROPIC_API_KEY=…        # or OPENAI_API_KEY / DEEPSEEK_API_KEY / GOOGLE_API_KEY
+export OLLAMA_BASE_URL=http://127.0.0.1:11434/v1   # a local server needs no key
+
+huginn runtime list --check       # `native` answers available when a provider is usable
+huginn run --agent native --executor ollama/qwen3-coder --profile lite
+```
+
+Providers are `anthropic`, `openai`, `google`, `bedrock`, plus `deepseek` and
+`ollama` as OpenAI-compatible endpoints. Any other OpenAI-compatible gateway is
+declarable without a code change:
+
+```sh
+export HUGINN_NATIVE_PROVIDERS=mygateway
+export MYGATEWAY_BASE_URL=https://gateway.internal/v1
+export MYGATEWAY_API_KEY=…
+huginn run --agent native --executor mygateway/some-model
+```
+
+### The policy the native runtime enforces
+
+`.huginn/policy.json` (optional) adds rules; the built-in ones always apply:
+
+```json
+{
+  "denyCommands": ["npm publish"],
+  "denySubstrings": ["--to prod"],
+  "maxToolCallsPerPhase": 40
+}
+```
+
+| Rule | What it refuses |
+|---|---|
+| workspace containment | any read or write whose path escapes the worktree, including through a planted symlink |
+| read-only phase | `write_file`/`edit_file` during `SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW` |
+| protected paths | `.git/hooks/`, `.git/config`, `.harness/` and `.huginn/state.json` — huginn's own, never the phase's |
+| command denylist | privilege escalation, recursive deletes outside the workspace, `curl … \| sh`, `git push`, `git reset --hard`/`clean -f`/`checkout -- .`, `chmod 777` |
+| tool budget | more than `maxToolCallsPerPhase` calls in one phase |
+| permissions | `--permissions ask` asks before a write or a command; `deny` refuses without asking |
+
+A malformed policy file stops the runtime with the parse error instead of running
+with fewer rules than were written.
+
+### What the receipt proves, and what it does not
+
+A native run writes `version: 3`, which adds `tools: { workspaceRoot, rules,
+calls[], counts }`. `huginn report` prints it as a third lane and sorts denials
+first. The block is **absent** for a guest run — "no calls" and "no ledger" are
+different facts and the receipt never conflates them.
+
+Still not proven by any receipt: that the model's *reasoning* was sound, that a
+command a guest ran was what it reported, or that a write through `run_command`
+(e.g. `echo x > /tmp/y`) stayed inside the workspace. Containment covers the tool
+layer, not the shell.
+
+### Not measured yet
+
+The native runtime has **not** been run through the 59-cell bank in
+`docs/DECISION-2026-11.md`, and no paid provider has been exercised. Until it is,
+`native` is available and documented but not the default: `opencode` remains the
+fallback when nothing is configured, exactly as before ADR-77.
 
 ### What the columns mean
 

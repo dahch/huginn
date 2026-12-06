@@ -35,6 +35,13 @@ jobs:
       - name: Integration tests
         run: bunx vitest run
 
+      # The native runtime (ADR-77) imports `@strands-agents/sdk` lazily, so a bundling
+      # or resolution break there would otherwise only surface when someone runs
+      # `--agent native`. This builds a real SDK agent with a scripted model: no
+      # network, no credentials, and it proves the loop loads under Bun.
+      - name: Native runtime smoke (Bun + Strands SDK)
+        run: bun test test/engine/agent/nativeConformance.test.ts test/engine/agent/nativeDriver.test.ts
+
       - name: Build
         run: bun run build
 

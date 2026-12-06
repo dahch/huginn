@@ -4,6 +4,8 @@ import type { OpencodeClient } from "@opencode-ai/sdk";
 import {
   AGENT_REGISTRY,
   AGENT_TARGETS,
+  NATIVE_RUNTIME_ID,
+  type RuntimeSelection,
   REMOVED_AGENT_TARGETS,
   removedAgentTargetNotice,
   type AgentTarget,
@@ -16,6 +18,7 @@ import { createClaudeSdkPort } from "./drivers/claude-sdk.js";
 import { createKimiSdkPort } from "./drivers/kimi-sdk.js";
 import { createQwenSdkPort } from "./drivers/qwen-sdk.js";
 import { createOpencodePort } from "./drivers/opencode.js";
+import { createNativePort } from "./drivers/native.js";
 import type { RuntimeCapabilities, RuntimePort } from "./port.js";
 import type { PermissionMode } from "../../config.js";
 import {
@@ -170,6 +173,14 @@ export function isAgentTarget(value: string): value is AgentTarget {
 }
 
 /**
+ * True when `value` names something that can execute the cycle: one of the
+ * thirteen provisioning targets, or huginn's own runtime (ADR-77).
+ */
+export function isRuntimeSelection(value: string): value is RuntimeSelection {
+  return value === NATIVE_RUNTIME_ID || isAgentTarget(value);
+}
+
+/**
  * Scan PATH to discover installed CLI binaries for every known agent target.
  *
  * The result is sorted by **id**, never by registry order. The registry order is
@@ -200,15 +211,22 @@ export async function detectAvailableAgents(
 }
 
 /**
- * Resolve the effective AgentTarget with strict precedence:
+ * Resolve the effective runtime with strict precedence:
  * CLI flag --agent -> project config -> user config -> HUGINN_AGENT env ->
  * first **detected** available agent in alphabetical order -> fallback to opencode.
+ *
+ * `native` (ADR-77) is accepted at every level, including a persisted config: it
+ * has no binary on `PATH` and no provisioning row, so it can never be "detected"
+ * and must be honoured wherever it is named explicitly. Detection still orders by
+ * id and still falls back to `opencode`, so a machine with no native credentials
+ * behaves exactly as it did before this runtime existed.
  */
-export async function resolveAgent(sources: AgentResolutionSources = {}): Promise<AgentTarget> {
-  const validateTarget = (val: string): AgentTarget => {
+export async function resolveAgent(sources: AgentResolutionSources = {}): Promise<RuntimeSelection> {
+  const supported = [NATIVE_RUNTIME_ID, ...AGENT_TARGETS].join(", ");
+  const validateTarget = (val: string): RuntimeSelection => {
     const candidate = val.trim().toLowerCase();
-    if (!isAgentTarget(candidate)) {
-      throw new Error(`Unknown agent target: "${val}". Supported targets: ${AGENT_TARGETS.join(", ")}`);
+    if (!isRuntimeSelection(candidate)) {
+      throw new Error(`Unknown agent target: "${val}". Supported targets: ${supported}`);
     }
     return candidate;
   };
@@ -222,15 +240,15 @@ export async function resolveAgent(sources: AgentResolutionSources = {}): Promis
    * An arbitrary unknown value is still rejected, so a hostile config cannot
    * name an arbitrary binary (SEC-001).
    */
-  const fromStoredConfig = (val: string | undefined, where: string): AgentTarget | undefined => {
+  const fromStoredConfig = (val: string | undefined, where: string): RuntimeSelection | undefined => {
     const candidate = val?.trim().toLowerCase();
     if (!candidate) return undefined;
     if (REMOVED_AGENT_TARGETS.has(candidate)) {
       console.warn(removedAgentTargetNotice(candidate, where));
       return undefined;
     }
-    if (isAgentTarget(candidate)) return candidate;
-    throw new Error(`Unknown agent target: "${val}". Supported targets: ${AGENT_TARGETS.join(", ")}`);
+    if (isRuntimeSelection(candidate)) return candidate;
+    throw new Error(`Unknown agent target: "${val}". Supported targets: ${supported}`);
   };
 
   if (sources.flagAgent && sources.flagAgent.trim().length > 0) {
@@ -404,8 +422,20 @@ export function getGenericRuntimePort(options: RuntimeOptions = {}): RuntimePort
  * {@link toRuntimePort}: identical behaviour, with capabilities stated instead
  * of implied. New drivers register here by returning their own `RuntimePort`.
  */
-export function getRuntimePort(target: AgentTarget | "generic", options: RuntimeOptions = {}): RuntimePort {
+export function getRuntimePort(
+  target: AgentTarget | "generic" | "native",
+  options: RuntimeOptions = {},
+): RuntimePort {
   if (target === "generic") return getGenericRuntimePort(options);
+  // The one runtime huginn owns (ADR-77). It is not a provisioning target: there is
+  // no CLI to install and no MCP file to write, so it is resolved before the
+  // target table is consulted.
+  if (target === "native") {
+    return createNativePort({
+      ...(options.projectPath !== undefined ? { projectPath: options.projectPath } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    });
+  }
   // Drivers that own their SDK; every other target is still the legacy adapter
   // behind the bridge until its driver lands.
   if (target === "pi") {
@@ -438,7 +468,7 @@ export function getRuntimePort(target: AgentTarget | "generic", options: Runtime
  * exists so the engines' dependency reads as "the thing that runs", while
  * `getAgentRuntime` stays the provisioning/argv view.
  */
-export function getEnginePort(target: AgentTarget, options: RuntimeOptions = {}): RuntimePort {
+export function getEnginePort(target: RuntimeSelection, options: RuntimeOptions = {}): RuntimePort {
   return getRuntimePort(target, options);
 }
 

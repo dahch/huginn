@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import type { PhaseName } from "./engine/types";
 import {
   AGENT_TARGETS,
+  NATIVE_RUNTIME_ID,
   REMOVED_AGENT_TARGETS,
   removedAgentTargetNotice,
 } from "./agents/integrator";
@@ -226,11 +227,13 @@ function sanitizeConfig(value: unknown, path: string): UserConfig {
       // warn and fall back instead of selecting a runtime that no longer exists.
       if (REMOVED_AGENT_TARGETS.has(candidate)) {
         console.warn(removedAgentTargetNotice(candidate, `config ${path}`));
-      } else if ((AGENT_TARGETS as readonly string[]).includes(candidate)) {
+      } else if (candidate === NATIVE_RUNTIME_ID || (AGENT_TARGETS as readonly string[]).includes(candidate)) {
+        // `native` has no provisioning row and no binary to detect, so it can only
+        // ever be selected explicitly — here or with `--agent` (ADR-77).
         out.agent = candidate;
       } else {
         console.warn(
-          `[huginn] config ${path}: "agent" must be one of [${AGENT_TARGETS.join(", ")}]; ignoring`,
+          `[huginn] config ${path}: "agent" must be one of [${[NATIVE_RUNTIME_ID, ...AGENT_TARGETS].join(", ")}]; ignoring`,
         );
       }
     } else if (key === "mode") {

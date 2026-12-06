@@ -30,8 +30,10 @@ function installCli(name: string): string {
 }
 
 describe("RuntimeId vs provisioning target (M4b)", () => {
-  it("keeps six runtimes and maps every provisioning target onto one", () => {
-    expect(RUNTIME_IDS).toEqual(["pi", "codex", "claude", "opencode", "qwen", "kimi", "generic"]);
+  it("keeps the owned runtime plus six guests, and maps every provisioning target onto one", () => {
+    // ADR-77: `native` is a runtime without a provisioning row, listed first
+    // because it is the one huginn owns.
+    expect(RUNTIME_IDS).toEqual(["native", "pi", "codex", "claude", "opencode", "qwen", "kimi", "generic"]);
     for (const target of AGENT_TARGETS) {
       expect(RUNTIME_IDS).toContain(AGENT_TARGET_RUNTIME[target]);
       expect(runtimeIdForTarget(target)).toBe(AGENT_TARGET_RUNTIME[target]);
