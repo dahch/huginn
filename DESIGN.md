@@ -392,6 +392,16 @@ Frontend mapping of choices:
 - Headless TTY: `r`/`c`/`a` (gate), `a`/`o`/`d` (permission).
 - Headless non-TTY: permission → `deny`, gate → `abort` (state preserved for resume).
 - TUI: same keys; `space`/`p` toggles engine pause (polled every 200 ms), `q`/`Esc` aborts.
+
+**An abort must not wait for the phase to finish.** `requestAbort()` does three things, and all three
+were needed to make `Esc` feel immediate: it flips `abortRequested`, it interrupts **every** open
+session (a concurrent stage holds two or three at once — interrupting only `activeSession` left its
+siblings running), and it wakes the stage so it stops waiting. Without the last part a
+`Promise.allSettled` over the stage's phases kept the run alive until the slowest member's interrupt
+landed, which is indistinguishable from a broken key. A driver that is asked to stop must also reject
+its pending turn rather than rely on its SDK: the native runtime's `cancelSignal` is advisory, so its
+`interrupt()` races the stream against a rejection. An abort is reported as an abort, never as
+"a concurrent audit failed" — a gate nobody judged must not record a verdict.
 - Permission `ask` answers map to opencode responses: `deny`→`reject`,
   `continue`→`always`, `retry`→`once`.
 
@@ -682,6 +692,16 @@ flowchart LR
     G["huginn install"] --> H["handleInstallCommand(): no-op notice, exit 0"]
 ```
 
+- **`session.prompt(request)` carries per-turn decisions, and a driver must honour them.** `model`
+  (the role's model — ADR-80 runs `SECURE_CHECK`/`REVIEW` on the judge), `timeoutMs` and `reasoning`
+  are per turn, not per session; `agent` names opencode's built-in `build` agent and every other driver
+  ignores it by contract, while `directory` is fixed when the session opens because a turn that moved it
+  would escape the policy the session was created with. `src/engine/agent/conformance.ts` enforces this:
+  its cases run against optional seams (`makeRecordingPort`, `makeHangingPort`,
+  `makeEffortRecordingPort`, `makeToolCallingPort`) and `skip` — named, never passed silently — when a
+  driver cannot provide one. A driver that reads only the session's model collapses the three roles onto
+  one model and lets the console name a model no request ever used, which is exactly the defect the
+  native runtime shipped with until the per-turn tests existed.
 - `src/engine/steps/instructions.ts` inlines the five roles (`spec-auditor`, `qa`, `security`,
   `doc-writer`, `reviewing`) and the task bodies, preserving the exact literals the gates depend on
   (`AUDIT-ONLY MODE`, the `### Overall fidelity:` / `### Overall gate:` markers, the trailing handoff
@@ -752,8 +772,11 @@ flowchart LR
   edited) — the parser regexes and the embedded marker lines are the contract, and both now live in
   the same repository, so a change to a marker must update the parser in the same commit.
 - All model traffic is synchronous request/response through one opencode
-  session per iteration; parallelism (multiple agents at once) is deliberately
-  not attempted, which keeps verdict ordering and state trivial.
+  session per iteration. Multiple *agents working at once* is deliberately not
+  attempted, which keeps verdict ordering and state trivial — the one exception
+  is ADR-80's read-only stage: two or more **auditors** of the same increment may
+  overlap, because none of them can write. That is bounded by each profile's
+  phase set (see the profile section), never by the engine's willingness.
 
 ## 13. Muninn Memory Engine — moved to its own package
 
@@ -2282,17 +2305,38 @@ immediately, and its footer reminds the user that Muninn memory is project-scope
 The pipeline was already data (`PipelineStep[]`), so a profile is a **named, ordered subset of the
 existing phase vocabulary** plus the evidence it must freeze — `runPhase`/`runIteration` are
 untouched. `src/engine/profiles.ts` defines `PROFILES: Record<ProfileName, ProfileSpec>`
-(`ProfileName = "huginn"|"sdd"|"odd"|"rdd"|"strict-tdd"`, `DEFAULT_PROFILE = "huginn"`, i.e. the
+(`ProfileName = "huginn"|"sdd"|"odd"|"rdd"|"strict-tdd"|"quality"|"lite"`, `DEFAULT_PROFILE = "huginn"`, i.e. the
 **Huginn Cycle**), each with `phases`, an `evidence` rule (`none`/`receipt`/`snapshot`), and an
 optional `preamble` folded into the iteration prompt:
 
 | profile | phases | evidence |
 |---|---|---|
 | `huginn` | SPEC_AUDIT → EXECUTE → VERIFY → VALIDATE_STEP → TEST_MODULE → SECURE_CHECK → REVIEW → DOC_SYNC → COMMIT_ALL | receipt |
-| `sdd` | SPEC_AUDIT → EXECUTE → VALIDATE_STEP → TEST_MODULE → REVIEW → DOC_SYNC → VERIFY → COMMIT_ALL (+ spec-first preamble) | receipt |
+| `sdd` | SPEC_AUDIT → EXECUTE → TEST_MODULE → VALIDATE_STEP → REVIEW → DOC_SYNC → VERIFY → COMMIT_ALL (+ spec-first preamble; `VALIDATE_STEP`+`REVIEW` overlap) | receipt |
 | `odd` | EXECUTE → TEST_MODULE → VERIFY → COMMIT_ALL | none |
 | `rdd` | EXECUTE → TEST_MODULE → VALIDATE_STEP → VERIFY → COMMIT_ALL | receipt |
 | `strict-tdd` | TEST_MODULE → EXECUTE → TEST_MODULE → VALIDATE_STEP → VERIFY → COMMIT_ALL | snapshot |
+
+**Concurrency is a property of the phase set, not the order.** `planStages` (`src/engine/phaseGraph.ts`)
+groups a *contiguous* run of `readOnly` steps into one stage, so a profile declaring N read-only
+phases can form **at most one** concurrent stage however it is ordered — the only way to a second
+one is to put a writer between two auditors, i.e. to move an audit across `EXECUTE`. That is the
+whole reason ADR-80 shipped a single overlap and why "add parallelism" cannot mean "reorder":
+
+| profile | concurrent stage | why |
+|---|---|---|
+| `huginn` | `SECURE_CHECK` + `REVIEW` | the pair ADR-80 shipped |
+| `quality` | `VALIDATE_STEP` + `SECURE_CHECK` + `REVIEW` | its three audits are adjacent |
+| `sdd` | `VALIDATE_STEP` + `REVIEW` | runs the suite before the fidelity audit, matching `quality` |
+| `rdd`, `odd`, `lite`, `strict-tdd` | none | one read-only phase each: no ordering can overlap |
+
+The orchestrator's turn is gated on `concurrentStages(stages).length >= 2`
+(`CycleEngine.orchestrate`). No profile reaches 2 today, so the orchestrator is either not asked or
+can only answer "overlap the one stage" — which is why `--orchestrate` exists for a run that wants
+the reasoning recorded anyway. Whether to spend a model turn giving a cheap profile a second
+read-only audit is an explicit product decision, not a gap: `odd` and `lite` exist precisely to
+avoid that spend. `test/engine/profiles.test.ts` freezes the map above and proves no permutation of
+any profile reaches two stages without a writer between the auditors.
 
 - **Surface.** `--profile <id>` on `run` and `live`, `profile` in `RunConfig`/`UserConfig`/
   `stateSchema` (sanitized like `mode`), and `huginn config set --profile`. `resolveProfile` fails

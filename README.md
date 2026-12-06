@@ -985,7 +985,10 @@ retrieval off. `huginn memory decisions` backfills an existing `adr.md` (or `ADR
 
 The auditor phases (`SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW`) are **read-only**: huginn
 hashes the working tree before and after the step and forces BLOCKED if the signature is missing or
-changed, so an audit that wrote to the repository cannot pass a gate.
+changed, so an audit that wrote to the repository cannot pass a gate. Being read-only is also what
+makes them the only phases that may overlap: `huginn` runs `SECURE_CHECK` and `REVIEW` at the same
+time, `quality` runs `VALIDATE_STEP`+`SECURE_CHECK`+`REVIEW`, and `sdd` runs
+`VALIDATE_STEP`+`REVIEW` — see the profile table below.
 
 Every iteration is an **atomic increment**: `COMMIT_ALL` commits deterministically, and after the
 pipeline completes, before promotion, huginn commits anything left uncommitted
@@ -1030,12 +1033,30 @@ deterministic `VERIFY` phase before its commit:
 | Profile | Name | Pipeline |
 |---|---|---|
 | `huginn` | Huginn Cycle (default) | spec-audit → execute → **verify** → validate-step → test-module → secure-check → review → doc-sync → commit-all |
-| `sdd` | Spec-Driven Development | spec-audit → execute → validate-step → test-module → review → doc-sync → **verify** → commit-all, with a spec/design/tasks **preamble** folded into execute and the run committed only after verification |
+| `sdd` | Spec-Driven Development | spec-audit → execute → **test-module → validate-step → review** (`validate-step`+`review` overlap) → doc-sync → **verify** → commit-all, with a spec/design/tasks **preamble** folded into execute and the run committed only after verification |
 | `odd` | Organic-Driven Development | execute → test-module → **verify** → commit-all (lightweight daily changes, no heavy gates) |
 | `rdd` | Receipt-Driven Development | execute → test-module → validate-step → **verify** → commit-all, where verification **freezes a receipt** the commit references |
 | `strict-tdd` | Strict TDD | test-module (**expected to fail**) → execute → test-module → validate-step → **verify** → commit-all, with a **frozen worktree snapshot** recorded as evidence |
 | `quality` | Quality Cycle | execute → **verify** → test-module → validate-step → secure-check → review → doc-sync → commit-all — the quality gates without the whole-document spec audit, for delta-scoped changes |
 | `lite` | Lite Cycle | execute → **verify** → commit-all — the cheapest loop that still leaves a receipt: one model turn, the plan's own commands, one deterministic commit. `odd` when a quick commit is enough, `rdd` when a gate must run, `quality` when security/review/docs are the point |
+
+**Where a profile actually parallelizes (ADR-80).** A concurrent stage is a run of **adjacent**
+`readOnly` phases (`SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW`), and `planStages`
+groups only *contiguous* runs — so a profile's phase **set**, not the order alone, decides how much
+can overlap. Today:
+
+| profile | overlaps | why |
+|---|---|---|
+| `huginn` | `SECURE_CHECK` + `REVIEW` | the pair ADR-80 shipped |
+| `quality` | `VALIDATE_STEP` + `SECURE_CHECK` + `REVIEW` | the widest stage in the product |
+| `sdd` | `VALIDATE_STEP` + `REVIEW` | it runs the suite before the fidelity audit, like `quality` |
+| `rdd`, `odd`, `lite`, `strict-tdd` | **nothing, by design** | each declares a single read-only phase, so no ordering can overlap anything |
+
+The four deliberate no-parallelism profiles are the cheap and the test-first methodologies: giving
+them a second read-only audit would buy one concurrent stage at the price of a model turn on every
+iteration, which is exactly what `odd`/`lite` exist to avoid. The orchestrator therefore has
+nothing to decide there — and it is not asked (it needs two legal options), rather than paid to
+re-confirm the only one.
 
 - **Selecting it**: `--profile <id>` on `run` and `live`, `"profile"` in `.huginn/config.json`, or
   `huginn config set --profile <id>`. In the live console `/profile` opens the profile picker

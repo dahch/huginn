@@ -26,7 +26,7 @@ promises nothing beyond "a prompt went in and text came out".
 
 | Runtime | SDK | Declared capabilities | Verified here |
 |---|---|---|---|
-| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, interrupt, catalog:static (populated by discovery) | **verified end to end on 2026-12-06 through the real CLI**, with `commandcode/deepseek/deepseek-v4.1-flash`: `huginn run --agent native --profile lite` solved an increment in 50.6 s — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 (`usage` 22,255 in / 867 out, `tools.counts {ok: 9}`). A `VALIDATE_STEP` phase over the same model returned `blocked` in the schema with verified findings, after reading the source and running the module. The policy refused writes to `/tmp/…` a model chose (`path-outside-workspace`), and one gap in it was found *by* this run and fixed: the protected-path check matched the absolute prefix, so a project living under `.harness/` refused every write. Also run against Ollama (`ollama/lfm3:homelab`) and, since ADR-79, against a local OpenAI-compatible server that served `context_length: 131072` and received the configured bearer key. Conformance 12/12, 195 focused unit cases across policy, tools, fs, verdict, provider config, selection, receipt and driver. **Not verified**: Anthropic/OpenAI/Google/Bedrock credentials, and the model-quality bank — see "Not measured yet" |
+| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, per-turn model **and effort**, interrupt, catalog:static (populated by discovery) | **verified end to end on 2026-12-06 through the real CLI**, with `commandcode/deepseek/deepseek-v4.1-flash`: `huginn run --agent native --profile lite` solved an increment in 50.6 s — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 (`usage` 22,255 in / 867 out, `tools.counts {ok: 9}`). A `VALIDATE_STEP` phase over the same model returned `blocked` in the schema with verified findings, after reading the source and running the module. The policy refused writes to `/tmp/…` a model chose (`path-outside-workspace`), and one gap in it was found *by* this run and fixed: the protected-path check matched the absolute prefix, so a project living under `.harness/` refused every write. Also run against Ollama (`ollama/lfm3:homelab`) and, since ADR-79, against a local OpenAI-compatible server that served `context_length: 131072` and received the configured bearer key. Conformance 15/15 (the shared contract, including the cases that prove `request.model`, `request.timeoutMs` and the per-turn effort are honoured — see "Per-turn options" below), 195 focused unit cases across policy, tools, fs, verdict, provider config, selection, receipt and driver. **Not verified**: Anthropic/OpenAI/Google/Bedrock credentials, and the model-quality bank — see "Not measured yet" |
 | `pi` | `@earendil-works/pi-coding-agent` 1.5.2, in-process | history, interrupt, dynamic catalog, MCP listing | **one turn works with an explicit model** (`commandcode/deepseek/deepseek-v4.1-flash` → `pong`). The SDK does **not** enumerate the providers declared in `~/.pi/agent/models.json`, so the catalog is empty and availability carries a note instead of a refusal |
 | `codex` | `@openai/codex-sdk` 0.169.0 | history, **permissions: gate** | **one turn works out of the box** (`pong` in 4.1 s). No abort, no streaming, no approvals, no catalog |
 | `qwen` | `@qwen-code/sdk` 0.1.33 (bundles its CLI) | history, interrupt, interactive permissions | **driver verified by contract + conformance, provider not verified here.** The SDK loads, but a real turn returns `401 Invalid 'Authorization' header or token` on this machine: there are no Qwen credentials configured. That message now reaches the caller verbatim instead of collapsing into "qwen failed" |
@@ -59,6 +59,29 @@ also maps those frames into the console sink, so streaming is real on v2.
 Still open on this runtime: permissions and questions were not exercised against
 v2 (the response helper still uses the SDK's path), and a v1 server keeps the
 blocking prompt through the same code with no password.
+
+### Per-turn options: what a driver must honour
+
+`RuntimePromptRequest` carries four per-turn decisions, and a driver that declares
+the matching capability must honour them **per turn**, not only when the session
+opens:
+
+| Field | What it decides | Who honours it |
+|---|---|---|
+| `model` | the role's model (ADR-80: `thinker`, `executor`, `judge`) | every driver — `native` caches one built model per `reference+effort` and swaps `Agent.model` |
+| `timeoutMs` | the wall clock for one turn | every driver that can abort; `native` races the SDK stream against a deadline, because the SDK's own `cancelSignal` is advisory and never interrupts a model stream |
+| `reasoning` | the thinking effort for this turn | `native`, `opencode` and `codex` (`capabilities.reasoningEffort: true`); `qwen`/`kimi`/`claude`/`pi` declare `false` and ignore it |
+| `agent` | opencode's built-in `build` agent | `opencode` only; every other driver ignores it **by contract** |
+
+`directory` is the one field fixed at session creation: a turn that moved the
+workspace would escape the policy the session was opened with.
+
+The shared conformance suite (`src/engine/agent/conformance.ts`) enforces this.
+Its cases cannot be proven from a text-only turn, so they run against optional
+seams (`makeRecordingPort`, `makeHangingPort`, `makeEffortRecordingPort`,
+`makeToolCallingPort`) and a driver that fails to wire the matching one is skipped
+by name rather than passed. A driver that ignores `model`, `timeoutMs` or a
+claimed `reasoningEffort` fails the suite.
 
 ## The guest runtimes
 

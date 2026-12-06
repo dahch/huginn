@@ -177,6 +177,18 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
   the engine hashes the working tree before and after the step (`treeHash`) and forces `blocked` when
   the signature is **missing or changed** (`readOnlyTreeViolation`) — a phase that wrote to the
   repository cannot pass its own gate.
+- **Parallelism is per-profile, and four profiles deliberately have none.** The read-only phases
+  above are what `planStages` may run as one stage, and it groups only **contiguous** runs — so a
+  profile's phase *set* caps how much can overlap, and reordering can never create a second stage
+  without moving an audit across `EXECUTE`. `huginn` overlaps `SECURE_CHECK`+`REVIEW`, `quality`
+  overlaps `VALIDATE_STEP`+`SECURE_CHECK`+`REVIEW`, and `sdd` overlaps `VALIDATE_STEP`+`REVIEW`
+  (it runs the suite before the fidelity audit, matching `quality`). `rdd`, `odd`, `lite` and
+  `strict-tdd` declare a single read-only phase each and therefore **never overlap anything** — a
+  deliberate product decision, not a gap: buying them a concurrent stage would cost a model turn on
+  every iteration, which is exactly what `odd`/`lite` exist to avoid. The orchestrator only gets a
+  turn when a profile offers **two or more** concurrent stages, so today it is either not asked or
+  can only confirm the one stage (`--orchestrate` asks anyway, for the record).
+  `test/engine/profiles.test.ts` freezes the map and proves the permutation claim.
 - Repository-derived material is untrusted data: it is bounded (60 000 characters), sanitized,
   fence-neutralised and wrapped in a `<<<BEGIN/END UNTRUSTED-<nonce> …>>>` block whose nonce the
   content cannot guess (`embedUntrusted`), document paths are symlink-screened and contained
@@ -285,8 +297,14 @@ per-phase budget), `src/engine/agent/native/tools.ts` is the only door to the fi
 (`src/engine/verdict.ts`), so their verdict is a validated field; the prose parsers in `gate.ts` remain the
 guest fallback and must never be loosened. The driver reports `toolLedger()`/`toolPolicy()`, which the engine
 collects per phase into `IterationReceipt.version: 3` (`tools` block); **absent** means "no ledger", never
-"no calls". `.huginn/policy.json` adds rules and a budget, and a malformed one makes the runtime refuse to
-start. It is **not the default**: it must win the 59-cell bank before it replaces the guests
+"no calls". It honours the **per-turn** half of `RuntimePromptRequest` — the turn's own `model` (ADR-80:
+`REVIEW` runs on the judge, so the author never reviews itself), its `timeoutMs`, and its `reasoning`
+effort, which is baked into the model so the cache key is `reference+effort`. Two traps are worth knowing
+before touching it: the SDK's `cancelSignal` is **advisory** (tools and hooks read it, the model stream does
+not), so both the timeout and `interrupt()` work by racing the stream against a rejection rather than by
+aborting; and tool activity must be emitted from the ledger's `onCall` as `tool.start`/`tool.end` for
+**every** call, or the console's live panel stays blank for the whole phase. `.huginn/policy.json` adds rules
+and a budget, and a malformed one makes the runtime refuse to start. It is **not the default**: it must win the 59-cell bank before it replaces the guests
 ([RUNTIMES.md](RUNTIMES.md), "Not measured yet").
 
 **One list of runnable things (ADR-78).** `AgentTarget` is a *provisioning* destination, so it is not
