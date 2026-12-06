@@ -995,6 +995,67 @@ describe("ModelPickerModal Component", () => {
     expect(output).toContain("Step 2: Choose Executor");
   });
 
+  it("moves the thinking-effort cursor with ↑/↓ and records the chosen level", async () => {
+    // Regression: `useInput`'s handler is an `useEffectEvent`, so it kept the
+    // FIRST render's closure — where the catalog was still loading. The list was
+    // painted from fresh state but the handler read `levels.length === 0`, so
+    // ↓/↑ (and Enter, which read `levels[index]`) were silent no-ops and no
+    // effort ever reached `onSelect`. The screen must move *and* the answer must
+    // carry the level.
+    const stdout = new PassThrough();
+    const stdin = createMockStdin();
+    const runtime = createMockRuntime([
+      {
+        id: "anthropic/claude-3-7-sonnet",
+        name: "Claude 3.7 Sonnet",
+        provider: "Anthropic",
+        reasoningEfforts: ["low", "medium", "high"],
+      },
+    ]);
+    const onSelect = vi.fn();
+
+    const instance = render(
+      React.createElement(ModelPickerModal, {
+        runtime,
+        onSelect,
+        onCancel: vi.fn(),
+      }),
+      { stdout, stdin, patchConsole: false },
+    );
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    await wait(60);
+    stdin.write("\r"); // thinker
+    await wait(60);
+    stdin.write("\r"); // executor
+    await wait(60);
+    stdin.write("\r"); // judge -> the effort step
+    await wait(80);
+    // Two downs on the thinker's levels: low -> medium -> high.
+    stdin.write("\u001B[B");
+    await wait(40);
+    stdin.write("\u001B[B");
+    await wait(40);
+    // Up once, back to medium, so both directions are covered.
+    stdin.write("\u001B[A");
+    await wait(40);
+    stdin.write("\r"); // set the thinker's level, walk to the executor's
+    await wait(60);
+    stdin.write("s"); // skip the executor's level
+    await wait(60);
+    stdin.write("s"); // skip the judge's level -> save scope
+    await wait(60);
+    stdin.write("1"); // project
+    await wait(40);
+    stdin.write("\r");
+    await wait(80);
+    instance.unmount();
+
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    // The vi mocks below prove the walk; this one proves the level travelled.
+    expect(onSelect.mock.calls[0]![0].reasoning).toEqual({ thinker: "medium" });
+  });
+
   it("navigates model catalog with up and down arrow keys in thinker step", async () => {
     const stdout = new PassThrough();
     const stdin = createMockStdin();
@@ -1125,6 +1186,19 @@ describe("Live Mode Model Switching & Slash Commands", () => {
     ignorePlanChanges: false,
     sandbox: false,
   };
+
+  it("carries the picker's thinking effort into the engine config, not just the header", async () => {
+    // ADR-80: the picker collects an effort per role. `CycleEngine` reads
+    // `cfg.reasoning[role]` when it opens a phase's session, so a level that only
+    // reached the saved file (or only the header) would be advertised and never
+    // sent. This fixes the handoff at the one place it can break.
+    const live = new LiveEngine({ cfg: { ...baseConfig, reasoning: { thinker: "low" } } });
+    live.updateModels({ thinker: "anthropic/claude-opus-4-5" }, { executor: "high" });
+    expect(live.cfg.reasoning).toEqual({ thinker: "low", executor: "high" });
+    // A later model change that names no effort keeps the one already chosen.
+    live.updateModels({ executor: "opencode/gpt-5.1-codex" });
+    expect(live.cfg.reasoning).toEqual({ thinker: "low", executor: "high" });
+  });
 
   it("live.updateModels hot-swaps active thinker and executor models", () => {
     const runtime = createMockRuntime();
@@ -1330,6 +1404,67 @@ describe("Iteration 21 Review Fixes (REV-001 through REV-005)", () => {
 
   it("REV-001: ModelPickerModal is wrapped in React.memo", () => {
     expect((ModelPickerModal as any).$$typeof).toBe(Symbol.for("react.memo"));
+  });
+
+  it("REV-006: the picked thinking effort reaches the engine config, not just the modal", async () => {
+    // ADR-80 handoff. The picker asks model → effort in one walk; the engine reads
+    // `cfg.reasoning[role]` when it opens a phase's session. If the answer stopped
+    // at the modal (or only in the saved file) the header would advertise a level
+    // the next cycle never sends, which is the bug this closes. `session` scope is
+    // used so nothing is written to disk.
+    const configModule = await import("../../src/config");
+    vi.spyOn(configModule, "saveUserConfig").mockImplementation(() => {});
+
+    const { LiveApp } = await import("../../src/tui/LiveDashboard");
+    const stdout = new PassThrough();
+    const stdin = createMockStdin();
+    // A catalog whose model reports levels, which is what makes the effort step
+    // exist at all (a model with none is never offered).
+    const runtime = createMockRuntime([
+      {
+        id: "anthropic/claude-3-7-sonnet",
+        name: "Claude 3.7 Sonnet",
+        provider: "Anthropic",
+        reasoningEfforts: ["low", "medium", "high"],
+      },
+    ]);
+    const cfg = { ...baseConfig, chooseModel: true };
+    const live = new LiveEngine({ cfg, runtime });
+
+    const instance = render(
+      React.createElement(LiveApp, {
+        live,
+        cfg,
+        initialShowModelPicker: true,
+      }),
+      { stdout, stdin, patchConsole: false }
+    );
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    await wait(60);
+    stdin.write("\r"); // thinker
+    await wait(60);
+    stdin.write("\r"); // executor
+    await wait(60);
+    stdin.write("\r"); // judge -> the effort step
+    await wait(80);
+    stdin.write("\u001B[B"); // low -> medium
+    await wait(50);
+    stdin.write("\r"); // set thinker=medium, walk to the executor's
+    await wait(60);
+    stdin.write("s"); // skip the executor's level
+    await wait(60);
+    stdin.write("s"); // skip the judge's level -> save scope
+    await wait(60);
+    stdin.write("3"); // session only: nothing is written
+    await wait(40);
+    stdin.write("\r");
+    await wait(120);
+    instance.unmount();
+
+    expect(live.getConfig().reasoning).toEqual({ thinker: "medium" });
+    // Session scope must leave the file alone.
+    expect(configModule.saveUserConfig).not.toHaveBeenCalled();
   });
 
   it("REV-002: handleModelSelect performs persistence before state mutation and keeps modal open on failure", async () => {

@@ -24,6 +24,7 @@ import {
   contextStat,
   formatCount,
   gitStat,
+  headerRoleCells,
   mcpBadgeText,
   memoryStat,
   stageTip,
@@ -284,3 +285,73 @@ describe("mcpBadgeText (REQ-76)", () => {
     expect(text).not.toMatch(/[\u0000-\u001f\u007f]/);
   });
 });
+
+/**
+ * The live header's model row (ADR-73 / ADR-80).
+ *
+ * The row is a fixed budget on one line, so the assertions are about what it may
+ * spend and what it must never do: paint a shared model twice, wrap, or invent a
+ * role the run does not have.
+ */
+describe("headerRoleCells (ADR-80)", () => {
+  const widths = (cells: ReturnType<typeof headerRoleCells>): number =>
+    cells.reduce((sum, cell) => sum + stringWidth(cell.label + cell.model + (cell.effort ? ` · ${cell.effort}` : "")), 0);
+
+  it("paints the three roles with the effort each one was given", () => {
+    const cells = headerRoleCells(
+      [
+        { role: "thinker", model: "anthropic/claude-opus-4-5", effort: "high" },
+        { role: "executor", model: "opencode/gpt-5.1-codex", effort: "low" },
+        { role: "judge", model: "google/gemini-2.5-pro", effort: "medium" },
+      ],
+      200,
+    );
+    expect(cells.map((cell) => cell.role)).toEqual(["thinker", "executor", "judge"]);
+    expect(cells.map((cell) => cell.effort)).toEqual(["high", "low", "medium"]);
+    expect(cells[0]!.label).toBe("thinker: ");
+  });
+
+  it("says the judge inherits the executor instead of painting the id twice", () => {
+    const cells = headerRoleCells(
+      [
+        { role: "thinker", model: "a/thinker" },
+        { role: "executor", model: "b/executor" },
+        { role: "judge", model: "b/executor", inherits: true },
+      ],
+      200,
+    );
+    expect(cells.map((cell) => cell.role)).toEqual(["thinker", "executor"]);
+    // The marker is a property of the shared CELL, not of its label: folding it
+    // into the label put it before the id and painted "executor: · judgem".
+    expect(cells[1]!.label).toBe("executor: ");
+    expect(cells[1]!.sharedWith).toBe("judge");
+    expect(cells[1]!.model).toBe("b/executor");
+    expect(cells.filter((cell) => cell.model === "b/executor")).toHaveLength(1);
+  });
+
+  it("drops a role that does not fit instead of wrapping or claiming columns", () => {
+    const roles = [
+      { role: "thinker" as const, model: "anthropic/claude-opus-4-5" },
+      { role: "executor" as const, model: "opencode/gpt-5.1-codex" },
+      { role: "judge" as const, model: "google/gemini-2.5-pro" },
+    ];
+    const narrow = headerRoleCells(roles, 40);
+    expect(narrow.length).toBeLessThan(3);
+    expect(narrow.length).toBeGreaterThan(0);
+    expect(widths(narrow)).toBeLessThanOrEqual(40);
+  });
+
+  it("keeps an unset role out of the row", () => {
+    expect(headerRoleCells([{ role: "thinker", model: "  " }], 120)).toEqual([]);
+  });
+
+  it("never emits a control character or a bare newline", () => {
+    const cells = headerRoleCells(
+      [{ role: "thinker", model: "a/evil\u001b[31m\nmodel", effort: "hi\ngh" }],
+      120,
+    );
+    const painted = cells.map((cell) => cell.model + (cell.effort ?? "")).join("");
+    expect(painted).not.toMatch(/[\u0000-\u001f\u007f]/);
+  });
+});
+
