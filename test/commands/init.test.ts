@@ -651,7 +651,8 @@ describe("huginn init wizard — interactive", () => {
           scopeStep: options.saveScopeStep,
           models: (catalog?.models ?? []).map((model) => model.id),
         });
-        return { thinker: "vendor/think", executor: "vendor/exec", saveScope: "project" };
+        // The judge role (ADR-80) is part of the picker result now.
+        return { thinker: "vendor/think", executor: "vendor/exec", judge: "vendor/judge", saveScope: "project" };
       },
       promptText: async (_question, fallback) => fallback,
     });

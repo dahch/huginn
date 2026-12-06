@@ -15,11 +15,13 @@ import {
   getProjectConfigPath,
   getUserConfigPath,
   loadConfigLayers,
+  loadUserConfig,
   resolveModelsFromConfig,
   saveGlobalUserConfig,
   saveUserConfig,
   type UserConfig,
 } from "../config.js";
+import { describeRoleAgents } from "../engine/roles.js";
 import {
   DEFAULT_PROFILE,
   isProfileName,
@@ -35,19 +37,25 @@ export function printConfigUsage(): void {
 
 Usage:
   huginn config show [--project <path>] [--home <path>]
-  huginn config set [--thinker <m>] [--executor <m>] [--profile <id>] [--agent <id>]
+  huginn config set [--thinker <m>] [--executor <m>] [--judge <m>] [--profile <id>] [--agent <id>]
                     [--project <path>] [--home <path>] [--global]
+  huginn config provider [--project <path>] [--home <path>] [--global]
 
 Subcommands:
-  show   Print the effective thinker/executor, profile and runtime, with the layer each came from
-  set    Persist them to the project config (or the user config with --global)
+  show      Print the effective thinker/executor/judge, profile and runtime, with the layer each came from
+  set       Persist them to the project config (or the user config with --global)
+  provider  Add a provider to the native runtime with an interactive wizard
 
 Options:
-  --thinker <m>   Model string for the thinker role (set)
+  --thinker <m>   Model string for the thinker (orchestrator) role (set)
   --executor <m>  Model string for the executor role (set)
+  --judge <m>     Model string for the judge role, which runs REVIEW and SECURE_CHECK and
+                  writes the correction plan; unset makes it follow the executor (set)
   --profile <id>  Methodology profile (set)
   --agent <id>    Runtime that executes the cycle (set); without it the runtime is
                   detected from PATH at launch
+  --thinker-agent <id>, --executor-agent <id>, --judge-agent <id>
+                  Runtime each role runs on (set); unset means the run's own agent
   --global        Write to <home>/.huginn/config.json instead of the project config
   --project <path> Project root whose .huginn/config.json is read/written (default: cwd)
   --home <path>   Home directory override for the user config (default: os.homedir())
@@ -88,15 +96,18 @@ export async function handleConfigCommand(
     const flagThinker = asFlagString(args["--thinker"]);
     const flagExecutor = asFlagString(args["--executor"]);
     const layers = loadConfigLayers(projectPath, homeDir);
+    const flagJudge = asFlagString(args["--judge"]);
     const effective = resolveModelsFromConfig({
       flagThinker,
       flagExecutor,
+      flagJudge,
       projectConfig: layers.project,
       userConfig: layers.user,
     });
     const described = describeModelSources({
       flagThinker,
       flagExecutor,
+      flagJudge,
       projectConfig: layers.project,
       userConfig: layers.user,
     });
@@ -107,6 +118,10 @@ export async function handleConfigCommand(
     );
     console.log(
       `  executor = ${chalk.cyan(effective.executor)}  (source: ${described.executor.source})`,
+    );
+    console.log(
+      `  judge    = ${chalk.cyan(described.judge.value || `(follows executor: ${effective.executor})`)}` +
+        `  (source: ${described.judge.source})`,
     );
     console.log(chalk.bold("[huginn] methodology"));
     console.log(
@@ -129,6 +144,20 @@ export async function handleConfigCommand(
       persistedAgent
         ? `  agent    = ${chalk.cyan(persistedAgent)}  (source: ${agentSource})`
         : `  agent    = ${chalk.cyan("auto")}  (detected from PATH at launch)`,
+    );
+    // The per-role runtimes (ADR-80): a role that runs on an agent of its own is
+    // the one fact a user cannot infer from the resolved models above.
+    const roleAgents = describeRoleAgents({
+      projectConfig: layers.project,
+      userConfig: layers.user,
+    });
+    const perRole = (["thinker", "executor", "judge"] as const)
+      .filter((role) => roleAgents[role].agent !== undefined)
+      .map((role) => role + "=" + String(roleAgents[role].agent) + " (" + roleAgents[role].source + ")");
+    console.log(
+      perRole.length > 0
+        ? "  roles    = " + chalk.cyan(perRole.join(", "))
+        : "  roles    = " + chalk.cyan("all roles use the run's own agent"),
     );
     // Declared providers are part of the runtime story, and they live only in the
     // config files, so this is where a user finds out they are configured at all
@@ -160,9 +189,12 @@ export async function handleConfigCommand(
   }
 
   if (subcommand === "set") {
-    const rawFlags: Array<["thinker" | "executor", string, unknown]> = [
+    const rawFlags: Array<["thinker" | "executor" | "judge", string, unknown]> = [
       ["thinker", "--thinker", args["--thinker"]],
       ["executor", "--executor", args["--executor"]],
+      // The judge is a role of its own (ADR-80); an empty value clears it so the
+      // role follows the executor again.
+      ["judge", "--judge", args["--judge"]],
     ];
     const updates: UserConfig = {};
     let provided = false;
@@ -176,6 +208,32 @@ export async function handleConfigCommand(
         return;
       }
       updates[key] = raw.trim();
+    }
+    // The per-role runtimes (ADR-80), written as one nested object so the config
+    // keeps one role table instead of one key per role.
+    const roleAgentFlags: Array<["thinker" | "executor" | "judge", string, unknown]> = [
+      ["thinker", "--thinker-agent", args["--thinker-agent"]],
+      ["executor", "--executor-agent", args["--executor-agent"]],
+      ["judge", "--judge-agent", args["--judge-agent"]],
+    ];
+    const roleAgents: Record<string, string> = {};
+    for (const [role, flag, raw] of roleAgentFlags) {
+      if (raw === undefined) continue;
+      provided = true;
+      const candidate = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (candidate === "") {
+        console.error(chalk.red(`Error: ${flag} requires a runtime id (see huginn runtime list).`));
+        printConfigUsage();
+        process.exitCode = 1;
+        return;
+      }
+      roleAgents[role] = candidate;
+    }
+    if (Object.keys(roleAgents).length > 0) {
+      updates.agents = {
+        ...((loadConfigLayers(projectPath, homeDir).project.agents as Record<string, string> | undefined) ?? {}),
+        ...roleAgents,
+      };
     }
     // Methodology profile (REQ-36 / AC-36.2): validated like every other enum.
     const rawProfile = args["--profile"];
@@ -232,6 +290,38 @@ export async function handleConfigCommand(
     if (updates.executor !== undefined) console.log(`  executor = ${updates.executor}`);
     if (updates.profile !== undefined) console.log(`  profile  = ${updates.profile}`);
     if (updates.agent !== undefined) console.log(`  agent    = ${updates.agent}`);
+    return;
+  }
+
+  if (subcommand === "provider") {
+    // The interactive alternative to hand-editing `providers` (ADR-80): the
+    // wizard validates against the same rules the native loader applies, and the
+    // write goes through the atomic, symlink-safe saver every other key uses.
+    const { pickProviderInteractively } = await import("../tui/pickProvider.js");
+    const existing = loadUserConfig(projectPath, homeDir);
+    const result = await pickProviderInteractively({ existing });
+    if (!result) {
+      console.log("Provider not added (cancelled).");
+      return;
+    }
+    try {
+      if (args["--global"]) saveGlobalUserConfig(result.patch, homeDir);
+      else saveUserConfig(projectPath, result.patch);
+    } catch (err) {
+      console.error(
+        chalk.red(`Error: the provider could not be saved: ${(err as Error).message}`),
+      );
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      chalk.green(
+        `[huginn] added provider "${result.id}" to ${args["--global"] ? "the global config" : "the project config"}.`,
+      ),
+    );
+    console.log(
+      `  Use it as \`${result.id}/<model>\`; \`huginn doctor\` re-checks the declaration.`,
+    );
     return;
   }
 
