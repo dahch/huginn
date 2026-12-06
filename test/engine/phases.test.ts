@@ -106,6 +106,8 @@ function createMockContext(
     models: {
       thinker: { providerID: "opencode-go", modelID: "deepseek-v4-pro" },
       executor: { providerID: "opencode-go", modelID: "deepseek-v4-flash" },
+      // The judge role (ADR-80); REVIEW and SECURE_CHECK run on it.
+      judge: { providerID: "opencode-go", modelID: "deepseek-v4-pro" },
     },
     projectPath,
     iteration: {

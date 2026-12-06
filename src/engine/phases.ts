@@ -4,6 +4,7 @@ import type { OpencodeClient } from "@opencode-ai/sdk";
 import { formatModel, type Models } from "./modelRouter";
 import type { PromptResult } from "./agent/types.js";
 import type { RuntimeSession } from "./agent/port.js";
+import type { CorrectionPlan } from "./correctionPlan.js";
 import { pendingChanges, changedFilesSince, isGitRepo } from "./diff";
 import { commitAllPending, WorktreeError } from "./worktree";
 import { deterministicCommitMessage } from "./steps/commitMessage";
@@ -553,7 +554,9 @@ export async function testModule(ctx: PhaseContext): Promise<PromptResult> {
 export async function secureCheck(ctx: PhaseContext): Promise<PromptResult> {
   return promptWithContext(ctx, {
     text: secureCheckPrompt(ctx),
-    model: ctx.models.executor,
+    // A security audit is a judgment about the increment, so it runs on the
+    // judge's model (ADR-80); the executor only *fixes* what it found.
+    model: ctx.models.judge,
     timeoutMs: ctx.phaseTimeoutMs,
     directory: agentDirectory(ctx),
   });
@@ -562,7 +565,9 @@ export async function secureCheck(ctx: PhaseContext): Promise<PromptResult> {
 export async function review(ctx: PhaseContext): Promise<PromptResult> {
   return promptWithContext(ctx, {
     text: reviewPrompt(ctx),
-    model: ctx.models.executor,
+    // `REVIEW` is the judge's own phase: it decides what is wrong and writes the
+    // correction plan the executor applies (ADR-80).
+    model: ctx.models.judge,
     timeoutMs: ctx.phaseTimeoutMs,
     directory: agentDirectory(ctx),
   });
@@ -783,6 +788,12 @@ export function recordIterationMemory(opts: {
 export interface Remediation {
   plan?: string;
   actionItems?: string[];
+  /**
+   * The judge's structured decisions, rendered ahead of the free-form plan
+   * (ADR-80). When present, the executor applies these items literally; the
+   * architect's prose plan (if any) is context for them, not a replacement.
+   */
+  correctionPlan?: CorrectionPlan;
 }
 
 /**

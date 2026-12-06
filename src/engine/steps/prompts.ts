@@ -11,6 +11,7 @@ import {
   COMMAND_COMMIT_ALL,
   VALIDATE_STEP_SPEC_TASK,
 } from "./instructions.js";
+import { formatCorrectionPlan, type CorrectionPlan } from "../correctionPlan.js";
 import {
   auditStatusContract,
   boundEmbedded,
@@ -448,7 +449,7 @@ export function fixFindingsPrompt(
   label: string,
   report: string,
   extraInstructions?: string,
-  remediation?: { plan?: string; actionItems?: string[] },
+  remediation?: { plan?: string; actionItems?: string[]; correctionPlan?: CorrectionPlan },
 ): string {
   const plan = remediation?.plan?.trim()
     ? [
@@ -457,9 +458,13 @@ export function fixFindingsPrompt(
         embedUntrusted("remediation plan", boundEmbedded(remediation.plan, 24_000)),
       ].join("\n")
     : "";
+  // The judge's decisions come first and are not prose to interpret (ADR-80):
+  // they are the operative list, written by the role that reviewed the work.
+  const correction = formatCorrectionPlan(remediation?.correctionPlan);
   return joinBlocks(
     `The following "${label}" findings were flagged as BLOCKING. Fix ALL of them in the codebase now.`,
     extraInstructions ?? "",
+    correction,
     actionItemsBlock(remediation?.actionItems),
     "## Findings report",
     embedUntrusted("findings report", report),
