@@ -181,6 +181,27 @@ export function resolveProvider(provider: string, env: Record<string, string | u
 }
 
 /**
+ * Whether the AWS credential chain has an entry point this process can see.
+ *
+ * Not a call to STS — the chain may still reject the credentials — but enough to
+ * stop `bedrock` appearing on a machine that has never configured AWS.
+ */
+function awsCredentialsPresent(
+  env: Record<string, string | undefined>,
+  homeDir: string,
+): boolean {
+  if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) return true;
+  if (env.AWS_PROFILE && env.AWS_PROFILE.trim() !== "") return true;
+  if (env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || env.AWS_WEB_IDENTITY_TOKEN_FILE) return true;
+  try {
+    const credentials = path.join(homeDir, ".aws", "credentials");
+    return readFileSync(credentials, "utf8").trim() !== "";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Add the models a **local** OpenAI-compatible endpoint actually serves.
  *
  * The static table cannot know what a user has pulled, and listing a name the
@@ -341,8 +362,11 @@ export function nativeCatalog(
   const models: ModelInfo[] = [];
   for (const spec of PROVIDERS) {
     if (spec.kind === "bedrock") {
-      // Bedrock resolves credentials through the AWS chain, which this module
-      // cannot probe without importing the whole SDK; it is listed with a note.
+      // Bedrock resolves credentials through the AWS chain. The chain itself is the
+      // SDK's, but its entry points are checkable, and listing Bedrock on a machine
+      // with no AWS credentials is the same lie as listing a CLI that is not
+      // installed.
+      if (!awsCredentialsPresent(env, homeDir)) continue;
       for (const model of spec.models) {
         models.push({
           id: `${spec.id}/${model}`,
@@ -353,14 +377,16 @@ export function nativeCatalog(
       }
       continue;
     }
-    const hasKey = spec.keyless === true || apiKeyFrom(spec, env, homeDir) !== undefined;
-    if (!hasKey) continue;
-    // Discovered models first: they are what the endpoint actually serves. A
-    // keyless provider that was not probed (`extra` has no entry for it) is listed
-    // from the static table, because a local server is expected to be the reason
-    // the entry exists; a probe that ran and answered empty is still listed, since
-    // an unreachable server is reported by `explainModelReference` at session time.
+    // A keyless provider (a local server) is only usable when the probe reached it:
+    // listing it from the static table would promise a model that is not running,
+    // and `native` would look available on a machine with nothing configured. A
+    // gateway that needs a key is usable as soon as the key exists.
     const discovered = extra[spec.id] ?? [];
+    const hasKey =
+      spec.keyless === true ? discovered.length > 0 : apiKeyFrom(spec, env, homeDir) !== undefined;
+    if (!hasKey) continue;
+    // Discovered models first: they are what the endpoint actually serves. The
+    // static list fills in the rest for a provider that answered.
     for (const model of new Set([...discovered, ...spec.models])) {
       models.push({
         id: `${spec.id}/${model}`,
@@ -377,8 +403,9 @@ export function nativeCatalog(
     return {
       models,
       reason:
-        "no native provider has credentials in this environment; set ANTHROPIC_API_KEY, OPENAI_API_KEY, " +
-        "DEEPSEEK_API_KEY, GOOGLE_API_KEY, or point OLLAMA_BASE_URL at a local server",
+        "no native provider is usable in this environment: set ANTHROPIC_API_KEY, OPENAI_API_KEY, " +
+        "DEEPSEEK_API_KEY or GOOGLE_API_KEY, sign in to a gateway (commandcode reads ~/.pi/agent/auth.json), " +
+        "or point OLLAMA_BASE_URL at a local server that is running",
     };
   }
   return { models };

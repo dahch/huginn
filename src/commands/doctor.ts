@@ -7,17 +7,26 @@
  * Muninn DB are **critical** (AC-16.2); everything else degrades to a warning.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import chalk from "chalk";
 import {
   listRegistry,
   resolveMcpPaths,
+  type AgentTarget,
   type McpFormat,
   type ResolveOptions,
 } from "../agents/integrator.js";
 import { MemoryService } from "@dahch/muninn";
+import { loadConfigLayers, DEFAULT_AGENT } from "../config.js";
+import {
+  AGENT_BINARIES,
+  isRuntimeSelection,
+  resolveAgent,
+} from "../engine/agent/registry.js";
+import { NATIVE_RUNTIME_ID, runtimeLabel } from "../engine/agent/selection.js";
+import { nativeCatalog } from "../engine/agent/native/provider.js";
 
 export interface DoctorCheck {
   id: string;
@@ -164,6 +173,66 @@ function opencodeCheck(): DoctorCheck {
   };
 }
 
+/**
+ * The runtime the project is actually configured to use (ADR-78).
+ *
+ * `doctor` used to answer a fixed question — "is the opencode CLI installed?" — which
+ * is the wrong question for any project that selected something else, and a
+ * positively misleading one for `native`, which has no CLI by design. The check is
+ * synchronous on purpose (`runDoctorChecks` is a plain function its callers await
+ * nothing for): a target is probed by its binary on PATH, and `native` by its
+ * catalog, which reads the environment and the key file without loading the SDK.
+ */
+function configuredRuntimeCheck(
+  projectPath: string,
+  homeDir: string,
+  env: Record<string, string | undefined>,
+): DoctorCheck {
+  const layers = loadConfigLayers(projectPath, homeDir);
+  const stored = layers.project.agent ?? layers.user.agent ?? env.HUGINN_AGENT;
+  const selected = stored?.trim().toLowerCase() || DEFAULT_AGENT;
+  if (!isRuntimeSelection(selected)) {
+    return {
+      id: "agent-runtime",
+      label: "agent runtime",
+      status: "fail",
+      detail: `the configured runtime "${selected}" is not selectable — run huginn config set --agent <id>`,
+      critical: true,
+    };
+  }
+  const label = runtimeLabel(selected);
+  // A target is available when its binary is on PATH, exactly as the picker and the
+  // engine decide it.
+  const availability =
+    selected === NATIVE_RUNTIME_ID
+      ? (() => {
+          // The key file lives under the home this run was given, not the real one:
+          // `doctor --home` is how a test (and a fresh machine) describes a world.
+          const catalog = nativeCatalog(env, {}, homeDir);
+          return catalog.models.length > 0
+            ? { ok: true as const, detail: `${catalog.models.length} model(s) across the configured providers` }
+            : { ok: false as const, detail: catalog.reason ?? "no provider has credentials" };
+        })()
+      : (() => {
+          const found = AGENT_BINARIES[selected as AgentTarget] ?? [selected];
+          const onPath = (env.PATH ?? process.env.PATH ?? "")
+            .split(path.delimiter)
+            .filter(Boolean)
+            .flatMap((dir) => found.map((bin) => path.join(dir, bin)))
+            .find((candidate) => existsSync(candidate));
+          return onPath
+            ? { ok: true as const, detail: `on PATH at ${onPath}` }
+            : { ok: false as const, detail: `not found on PATH (install/authenticate ${selected})` };
+        })();
+  return {
+    id: "agent-runtime",
+    label: "agent runtime",
+    status: availability.ok ? "ok" : "warn",
+    detail: `${selected} — ${label}: ${availability.detail}${stored ? "" : " (detected default)"}`,
+    critical: false,
+  };
+}
+
 function integrationCheck(base: ResolveOptions): DoctorCheck {
   const specs = listRegistry();
   const registered: string[] = [];
@@ -296,6 +365,9 @@ export function runDoctorChecks(opts: DoctorOptions): DoctorReport {
   const checks: DoctorCheck[] = [
     ...gitChecks(projectPath),
     ...runtimeChecks(),
+    // The configured selection first: a warning about a CLI the project does not
+    // use is noise, and a native project has no CLI to warn about (ADR-78).
+    configuredRuntimeCheck(projectPath, homeDir, opts.env ?? process.env),
     opencodeCheck(),
     integrationCheck(base),
     muninnCheck(projectPath, dbPath),

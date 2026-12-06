@@ -6,7 +6,7 @@ import {
   type RuntimeSelection,
 } from "../../agents/integrator.js";
 import { isRuntimeSelection } from "./registry.js";
-import { nativeCatalog } from "./native/provider.js";
+import { discoverableProviders, discoveredModels, nativeCatalog } from "./native/provider.js";
 import type { Availability } from "./port.js";
 
 /**
@@ -92,9 +92,19 @@ export async function probeNativeAvailability(
       reason: `the Strands SDK could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  const catalog = nativeCatalog(env);
+  // Ask the keyless endpoints what they serve before deciding: a local server that
+  // is running is a usable provider, and one that is not must not make `native`
+  // look available (the catalog only lists what a probe reached, ADR-78).
+  const extra: Record<string, string[]> = {};
+  await Promise.all(
+    discoverableProviders().map(async (spec) => {
+      const models = await discoveredModels(spec, env);
+      if (models) extra[spec.id] = models;
+    }),
+  );
+  const catalog = nativeCatalog(env, extra);
   if (catalog.models.length === 0) {
-    return { ok: false, reason: catalog.reason ?? "no provider has credentials in this environment" };
+    return { ok: false, reason: catalog.reason ?? "no native provider is usable in this environment" };
   }
   return { ok: true, note: `${catalog.models.length} model(s) across the configured providers` };
 }

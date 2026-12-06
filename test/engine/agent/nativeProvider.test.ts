@@ -170,11 +170,27 @@ describe("the catalog", () => {
     expect(providers.has("anthropic")).toBe(false);
     expect(providers.has("deepseek")).toBe(false);
     expect(providers.has("commandcode")).toBe(false);
-    // Bedrock resolves through the AWS chain, so it is listed with a note rather
-    // than probed.
-    expect(providers.has("bedrock")).toBe(true);
-    // Ollama is keyless: a local server is a legitimate target with no credential.
-    expect(providers.has("ollama")).toBe(true);
+    // Bedrock needs an entry point in the AWS chain, and Ollama needs a server that
+    // answered the probe: listing either on faith would make `native` look
+    // available on a machine with nothing configured (ADR-78).
+    expect(providers.has("bedrock")).toBe(false);
+    expect(providers.has("ollama")).toBe(false);
+  });
+
+  it("lists bedrock only when the AWS chain has an entry point", () => {
+    const catalog = nativeCatalog({ AWS_ACCESS_KEY_ID: "a", AWS_SECRET_ACCESS_KEY: "b" }, {}, emptyHome);
+    expect(catalog.models.some((model) => model.provider === "bedrock")).toBe(true);
+  });
+
+  it("lists a local server only when it answered the probe", () => {
+    const absent = nativeCatalog({ OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" }, {}, emptyHome);
+    expect(absent.models.some((model) => model.provider === "ollama")).toBe(false);
+    const present = nativeCatalog(
+      { OLLAMA_BASE_URL: "http://127.0.0.1:9/v1" },
+      { ollama: ["pulled-model"] },
+      emptyHome,
+    );
+    expect(present.models.some((model) => model.provider === "ollama")).toBe(true);
   });
 
   it("never returns an empty catalog with no reason", () => {
