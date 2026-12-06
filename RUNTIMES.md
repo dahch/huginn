@@ -26,7 +26,7 @@ promises nothing beyond "a prompt went in and text came out".
 
 | Runtime | SDK | Declared capabilities | Verified here |
 |---|---|---|---|
-| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, interrupt, static catalog | **verified end to end on 2026-12-06 against Ollama** (`ollama/lfm3:homelab`): a whole `lite` iteration — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 with `usage` (19,228 in / 1,247 out) and the ledger. The policy refused writes to `/tmp/…` chosen by a real model (`path-outside-workspace`), and gate phases answered in the schema (`blocked` + findings). Conformance (12/12) and 50 focused unit cases pass. **Not verified**: paid providers (Anthropic/OpenAI/Google/Bedrock) and the model-quality bank — see "Not measured yet" |
+| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, interrupt, static catalog | **verified end to end on 2026-12-06 through the real CLI**, with `commandcode/deepseek/deepseek-v4.1-flash`: `huginn run --agent native --profile lite` solved an increment in 50.6 s — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 (`usage` 22,255 in / 867 out, `tools.counts {ok: 9}`). A `VALIDATE_STEP` phase over the same model returned `blocked` in the schema with verified findings, after reading the source and running the module. The policy refused writes to `/tmp/…` a model chose (`path-outside-workspace`), and one gap in it was found *by* this run and fixed: the protected-path check matched the absolute prefix, so a project living under `.harness/` refused every write. Also run against Ollama (`ollama/lfm3:homelab`). Conformance 12/12, 131 focused unit cases. **Not verified**: Anthropic/OpenAI/Google/Bedrock credentials, and the model-quality bank — see "Not measured yet" |
 | `pi` | `@earendil-works/pi-coding-agent` 1.5.2, in-process | history, interrupt, dynamic catalog, MCP listing | **one turn works with an explicit model** (`commandcode/deepseek/deepseek-v4.1-flash` → `pong`). The SDK does **not** enumerate the providers declared in `~/.pi/agent/models.json`, so the catalog is empty and availability carries a note instead of a refusal |
 | `codex` | `@openai/codex-sdk` 0.169.0 | history, **permissions: gate** | **one turn works out of the box** (`pong` in 4.1 s). No abort, no streaming, no approvals, no catalog |
 | `qwen` | `@qwen-code/sdk` 0.1.33 (bundles its CLI) | history, interrupt, interactive permissions | **driver verified by contract + conformance, provider not verified here.** The SDK loads, but a real turn returns `401 Invalid 'Authorization' header or token` on this machine: there are no Qwen credentials configured. That message now reaches the caller verbatim instead of collapsing into "qwen failed" |
@@ -83,8 +83,13 @@ huginn runtime list --check       # `native` answers available when a provider i
 huginn run --agent native --executor ollama/qwen3-coder --profile lite
 ```
 
-Providers are `anthropic`, `openai`, `google`, `bedrock`, plus `deepseek` and
-`ollama` as OpenAI-compatible endpoints. Any other OpenAI-compatible gateway is
+Providers are `anthropic`, `openai`, `google`, `bedrock`, plus `deepseek`,
+`commandcode` and `ollama` as OpenAI-compatible endpoints. `commandcode` also
+reads a key `pi` already stored, so a signed-in machine needs no export:
+
+```sh
+huginn run --agent native --executor commandcode/deepseek/deepseek-v4.1-flash --profile lite
+``` Any other OpenAI-compatible gateway is
 declarable without a code change:
 
 ```sh

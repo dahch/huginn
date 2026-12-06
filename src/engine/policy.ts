@@ -202,6 +202,11 @@ export function resolveInsideWorkspace(
   if (raw.includes("\0")) return { ok: false, reason: "the path contains a NUL byte" };
 
   const root = path.resolve(context.workspaceRoot);
+  // A model routinely names a file by the absolute path it just read, which is
+  // inside the workspace and must be accepted: refusing it by shape teaches the
+  // model to retry the same call forever and buries the denials that matter. The
+  // realpath probe below is what actually decides containment, so an absolute
+  // path outside the root is still refused.
   const absolute = path.resolve(root, raw);
   if (!isInside(root, absolute)) {
     return { ok: false, reason: `"${bounded(raw)}" resolves outside the workspace` };
@@ -223,8 +228,17 @@ export function resolveInsideWorkspace(
  * iteration is resumable. An agent that rewrites either is not doing the phase's
  * work, whatever the prompt said (ADR-41).
  */
-const PROTECTED_PATH_RE =
-  /(?:^|[\\/])\.git[\\/](?:hooks|config|config\.worktree)[\\/]|(?:^|[\\/])\.harness[\\/]|(?:^|[\\/])\.huginn[\\/]state\.json$/;
+function isProtectedPath(absolute: string, workspaceRoot: string): boolean {
+  // Relative to the workspace, so a workspace that itself lives under a
+  // `.harness/` directory (huginn's own scratch trees) does not protect everything
+  // inside it. The check is about what the phase may rewrite, not about where the
+  // project happens to sit on disk.
+  const relative = path.relative(path.resolve(workspaceRoot), absolute).split(path.sep).join("/");
+  if (relative === "" || relative.startsWith("..")) return false;
+  if (relative === ".huginn/state.json") return true;
+  if (relative.startsWith(".harness/")) return true;
+  return /^\.git\/(?:hooks|config|config\.worktree)(?:\/|$)/.test(relative);
+}
 
 /** True when the phase may not modify the tree. */
 export function isReadOnlyPhase(context: PolicyContext): boolean {
@@ -340,7 +354,7 @@ export function decideToolCall(tool: string, input: unknown, context: PolicyCont
   if (!resolved.ok) {
     return deny("path-outside-workspace", tool, requested, resolved.reason);
   }
-  if (writes && PROTECTED_PATH_RE.test(resolved.absolute)) {
+  if (writes && isProtectedPath(resolved.absolute, context.workspaceRoot)) {
     return deny(
       "path-outside-workspace",
       tool,

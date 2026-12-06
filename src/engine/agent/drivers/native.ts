@@ -17,9 +17,9 @@ import { NativeToolset, type RecordedToolCall } from "../native/tools";
 import {
   apiKeyFrom,
   baseUrlFor,
+  discoverableProviders,
   discoveredModels,
   nativeCatalog,
-  PROVIDERS,
   resolveModelReference,
   resolveProvider,
   splitModelReference,
@@ -356,7 +356,7 @@ export function createNativePort(
       // table. A slow or missing server contributes nothing and never blocks the
       // command: `discoveredModels` bounds itself.
       const extra: Record<string, string[]> = {};
-      const probes = PROVIDERS.filter((spec) => spec.keyless === true).map(async (spec) => {
+      const probes = discoverableProviders().map(async (spec) => {
         const models = await discoveredModels(spec, env);
         if (models) extra[spec.id] = models;
       });

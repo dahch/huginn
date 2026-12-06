@@ -87,6 +87,38 @@ describe("policy: workspace containment", () => {
     expect(decideToolCall("write_file", { path: ".huginn/receipts/iter-1.json", content: "{}" }, { workspaceRoot: workspace, phase: "EXECUTE" })).toEqual({ type: "allow" });
   });
 
+  it("protects those paths relative to the workspace, not by absolute shape", () => {
+    // A regression the CLI end-to-end run found: the guide above made every write
+    // fail whenever the project itself sat under `.harness/` (huginn's own scratch
+    // trees), because the check matched the prefix of the absolute path.
+    const nested = join(workspace, ".harness", "e2e", "repo");
+    mkdirSync(nested, { recursive: true });
+    expect(
+      decideToolCall("write_file", { path: "math.ts", content: "x" }, { workspaceRoot: nested, phase: "EXECUTE" }),
+    ).toEqual({ type: "allow" });
+    expect(
+      decideToolCall("edit_file", { path: join(nested, "math.ts"), old_string: "a", new_string: "b" }, {
+        workspaceRoot: nested,
+        phase: "EXECUTE",
+      }),
+    ).toEqual({ type: "allow" });
+    // The nested project's own state and hook files are still protected.
+    for (const path of [".harness/state.json", ".git/hooks/pre-commit", ".huginn/state.json"]) {
+      const denial = denyOf("write_file", { path, content: "x" }, { workspaceRoot: nested, phase: "EXECUTE" });
+      expect(denial.code).toBe("path-outside-workspace");
+    }
+  });
+
+  it("accepts a path the model named by its absolute location inside the workspace", () => {
+    // Models routinely echo back the absolute path they just read. Refusing it by
+    // shape burns turns on retries and buries the denials that matter.
+    const absolute = join(workspace, "src", "cart.ts");
+    expect(decideToolCall("read_file", { path: absolute }, { workspaceRoot: workspace })).toEqual({ type: "allow" });
+    expect(decideToolCall("write_file", { path: absolute, content: "x" }, { workspaceRoot: workspace, phase: "EXECUTE" })).toEqual({ type: "allow" });
+    // An absolute path outside it is still refused.
+    expect(denyOf("read_file", { path: "/etc/passwd" }, { workspaceRoot: workspace }).code).toBe("path-outside-workspace");
+  });
+
   it("demands a path from the tools that need one", () => {
     const denial = denyOf("write_file", { content: "x" }, { workspaceRoot: workspace });
     expect(denial.code).toBe("path-outside-workspace");

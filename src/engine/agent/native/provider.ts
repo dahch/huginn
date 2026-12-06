@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 import type { ModelCatalog, ModelInfo } from "../types";
 import type { ModelResolution } from "../port";
 
@@ -39,6 +42,16 @@ export interface ProviderSpec {
   readonly models: readonly string[];
   /** True when the provider needs no key (a local server). */
   readonly keyless?: boolean;
+  /**
+   * A key file to fall back to when no environment variable carries one, in the
+   * `{ "<provider>": { "key": "…" } }` shape an existing CLI already uses.
+   *
+   * The point is not to invent a secrets store: it is that a machine already signed
+   * in to an OpenAI-compatible gateway should not be asked to export its key again
+   * just to run huginn. The file is only **read**, never written, and an
+   * unreadable one is reported like a missing variable.
+   */
+  readonly keyFile?: { readonly path: string; readonly provider: string };
 }
 
 /**
@@ -86,6 +99,18 @@ export const PROVIDERS: readonly ProviderSpec[] = [
     baseUrl: "https://api.deepseek.com/v1",
     baseUrlEnv: "DEEPSEEK_BASE_URL",
     models: ["deepseek-chat", "deepseek-reasoner"],
+  },
+  {
+    id: "commandcode",
+    label: "Command Code (OpenAI-compatible)",
+    kind: "openai",
+    apiKeyEnv: ["COMMANDCODE_API_KEY"],
+    baseUrl: "https://api.commandcode.ai/provider/v1",
+    baseUrlEnv: "COMMANDCODE_BASE_URL",
+    // The model ids are provider-prefixed at the gateway, so the reference is
+    // `commandcode/deepseek/deepseek-v4.1-flash` and the model part keeps a slash.
+    models: ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1", "anthropic/claude-sonnet-4-6"],
+    keyFile: { path: ".pi/agent/auth.json", provider: "commandcode" },
   },
   {
     id: "ollama",
@@ -140,6 +165,16 @@ export function declaredProvider(provider: string, env: Record<string, string | 
   };
 }
 
+/**
+ * The providers whose served models are cheap and credential-free to ask about.
+ *
+ * Only the local one: probing a paid gateway on every `runtime list` would be a
+ * network call and a bill, and its catalog is not huginn's to enumerate.
+ */
+export function discoverableProviders(): ProviderSpec[] {
+  return PROVIDERS.filter((spec) => spec.keyless === true);
+}
+
 /** Resolve a provider spec from the built-in table, then the declared list. */
 export function resolveProvider(provider: string, env: Record<string, string | undefined>): ProviderSpec | undefined {
   return providerSpec(provider) ?? declaredProvider(provider, env);
@@ -182,13 +217,39 @@ export async function discoveredModels(
   }
 }
 
-/** The first environment variable of `spec` that carries a value. */
-export function apiKeyFrom(spec: ProviderSpec, env: Record<string, string | undefined>): string | undefined {
+/**
+ * Read a key out of a JSON file shaped `{ "<provider>": { "key": "…" } }`.
+ *
+ * Best effort by design: a missing or malformed file is "no key found", because the
+ * caller's job is to report which variable *or* file would supply one, and a
+ * credential file that a different tool owns is not huginn's to validate.
+ */
+function keyFromFile(spec: ProviderSpec, homeDir: string): string | undefined {
+  if (!spec.keyFile) return undefined;
+  try {
+    const raw = readFileSync(path.join(homeDir, spec.keyFile.path), "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const entry = parsed[spec.keyFile.provider];
+    if (!entry || typeof entry !== "object") return undefined;
+    const key = (entry as Record<string, unknown>).key;
+    if (typeof key !== "string" || key.trim() === "") return undefined;
+    return key.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The first environment variable of `spec` that carries a value, then its key file. */
+export function apiKeyFrom(
+  spec: ProviderSpec,
+  env: Record<string, string | undefined>,
+  homeDir: string = homedir(),
+): string | undefined {
   for (const name of spec.apiKeyEnv) {
     const value = env[name];
     if (value && value.trim() !== "") return value.trim();
   }
-  return undefined;
+  return keyFromFile(spec, homeDir);
 }
 
 /** The endpoint for a provider, with the environment override applied. */
@@ -217,6 +278,7 @@ export function splitModelReference(reference: string): { provider: string; mode
 export function explainModelReference(
   reference: string,
   env: Record<string, string | undefined> = process.env,
+  homeDir: string = homedir(),
 ): string {
   const parts = splitModelReference(reference);
   if (!parts) {
@@ -231,8 +293,9 @@ export function explainModelReference(
       `${parts.provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_BASE_URL=<url>`
     );
   }
-  if (!spec.keyless && spec.kind !== "bedrock" && !apiKeyFrom(spec, env)) {
-    return `the "${spec.id}" provider needs ${spec.apiKeyEnv.join(" or ")} in the environment`;
+  if (!spec.keyless && spec.kind !== "bedrock" && !apiKeyFrom(spec, env, homeDir)) {
+    const file = spec.keyFile ? `, or a key in ~/${spec.keyFile.path}` : "";
+    return `the "${spec.id}" provider needs ${spec.apiKeyEnv.join(" or ")} in the environment${file}`;
   }
   return "";
 }
@@ -273,6 +336,7 @@ export function resolveModelReference(
 export function nativeCatalog(
   env: Record<string, string | undefined> = process.env,
   extra: Record<string, string[]> = {},
+  homeDir: string = homedir(),
 ): ModelCatalog {
   const models: ModelInfo[] = [];
   for (const spec of PROVIDERS) {
@@ -289,9 +353,13 @@ export function nativeCatalog(
       }
       continue;
     }
-    const hasKey = spec.keyless === true || apiKeyFrom(spec, env) !== undefined;
+    const hasKey = spec.keyless === true || apiKeyFrom(spec, env, homeDir) !== undefined;
     if (!hasKey) continue;
-    // Discovered models first: they are what the endpoint actually serves.
+    // Discovered models first: they are what the endpoint actually serves. A
+    // keyless provider that was not probed (`extra` has no entry for it) is listed
+    // from the static table, because a local server is expected to be the reason
+    // the entry exists; a probe that ran and answered empty is still listed, since
+    // an unreachable server is reported by `explainModelReference` at session time.
     const discovered = extra[spec.id] ?? [];
     for (const model of new Set([...discovered, ...spec.models])) {
       models.push({

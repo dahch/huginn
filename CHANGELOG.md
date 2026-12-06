@@ -24,6 +24,13 @@
 - **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
   tool budget. A malformed file stops the runtime with the parse error instead of running with fewer rules
   than were written.
+- **`commandcode` joins the native providers**, because a machine already signed in to an
+  OpenAI-compatible gateway should not have to export its key again: the driver reads
+  `~/.pi/agent/auth.json` after the environment variables, so
+  `huginn run --agent native --executor commandcode/deepseek/deepseek-v4.1-flash` works on a box where
+  `pi` is signed in. Verified end to end through the CLI: a `lite` iteration in 50.6 s with a
+  `DeepSeek v4.1 flash` executor, 9 tool calls, `bun test` green in VERIFY, and a `VALIDATE_STEP`
+  returning `blocked` in the schema with verified findings.
 - **A runtime catalog that discovers local models.** `huginn runtime list --check` and the model picker now
   ask a local OpenAI-compatible server (`ollama`'s `/v1/models`, with a 1.5 s bound) what it actually serves,
   so the native runtime lists the models that exist instead of a hardcoded guess.
