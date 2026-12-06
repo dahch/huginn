@@ -365,6 +365,14 @@ export class CycleEngine {
    * its own phase opened, not whichever phase started last.
    */
   private sessionStack: RuntimeSession[] = [];
+  /**
+   * Callbacks waiting for the run to be aborted.
+   *
+   * A concurrent stage waits for several phases at once; without a signal to leave
+   * early, an abort had to wait for the slowest member's interrupt to land — and a
+   * driver that never answers meant the stage never ended.
+   */
+  private abortWaiters = new Set<() => void>();
   private get activeSession(): RuntimeSession | undefined {
     return this.sessionStack.at(-1);
   }
@@ -612,11 +620,21 @@ export class CycleEngine {
     this.abortRequested = true;
     this.outcome = { reason: "aborted" };
     this.decisions.resolveAll("abort");
+    // Wake anything waiting on the abort, so a stage can stop waiting for phases
+    // whose interrupts may take a while to be honoured.
+    for (const waiter of [...this.abortWaiters]) waiter();
     // Interrupt the in-flight agent request so the loop can observe the abort
     // immediately instead of waiting out a long phase timeout: aborting the
     // session server-side rejects the pending `session.prompt`/`command`.
-    if (this.activeSession) {
-      void this.activeSession.interrupt("aborted by the engine");
+    //
+    // EVERY open session, not only `activeSession`: a concurrent stage has two or
+    // three phases in flight, and interrupting just the top of the stack left its
+    // siblings running — Esc looked dead until the slowest audit finished.
+    const open = [...this.sessionStack];
+    if (open.length > 0) {
+      for (const session of open) {
+        void session.interrupt("aborted by the engine");
+      }
     } else if (this.state.iterationSessionId && this.runtime.abortSession) {
       void this.runtime.abortSession(this.state.iterationSessionId);
     }
@@ -1827,7 +1845,10 @@ export class CycleEngine {
     });
     const sessionDirectory = ctx.directory ?? ctx.projectPath;
     // The judge turn reads the increment from the same tree this phase writes to,
-    // so a review of a sandbox sees the sandbox (ADR-80).
+    // so a review of a sandbox sees the sandbox (ADR-80). These two cursors stay
+    // engine-wide on purpose: they are only read by the *sequential* judge path,
+    // and a concurrent stage passes its own directory/base commit explicitly
+    // through the phase context instead of racing on them.
     this.currentDirectory = sessionDirectory;
     if (ctx.baseCommit) this.currentBaseCommit = ctx.baseCommit;
     const session = await runtime.createSession({
@@ -2132,7 +2153,12 @@ export class CycleEngine {
       });
       let verdict = gate.verdict;
       if (gate.judge) {
-        const judge = await this.runJudge(step, result, sessionId);
+        // The judge turn runs on THIS phase's session, not on whatever is on top
+        // of `sessionStack`: inside a concurrent stage two phases are open at
+        // once, and `activeSession` is whichever started last — so the judge used
+        // to be sent down a session that was still busy with its own audit, and
+        // the SDK refused it with "Agent is already processing an invocation".
+        const judge = await this.runJudge(step, result, ctx.session, sessionId);
         verdict = mergeAuditVerdict(marker ?? null, judge.status);
       }
       result.verdict = verdict;
@@ -2323,9 +2349,16 @@ export class CycleEngine {
   private async runJudge(
     step: PipelineStep,
     result: GatedPhaseResult,
+    /**
+     * The session the phase itself ran on. Passed in rather than read from the
+     * stack because a concurrent stage has several sessions open: the judge must
+     * speak through its own phase's session, which is idle by the time the gate
+     * is decided, or a second invocation races the audit still in flight.
+     */
+    phaseSession: RuntimeSession | undefined,
     sessionId: string,
   ): Promise<Awaited<ReturnType<typeof judgePhase>>> {
-    const session = this.activeSession;
+    const session = phaseSession ?? this.activeSession;
     if (!session) {
       throw new Error("No agent session available for judge phase");
     }
@@ -2707,12 +2740,38 @@ export class CycleEngine {
       this.persist();
     }
 
-    const settled = await Promise.allSettled(
+    const members = Promise.allSettled(
       entries.map(async ({ step }) => {
         const verdict = await this.runPhaseIsolated(step, ctx, iteration);
         return { phase: step.phase, verdict };
       }),
     );
+
+    // An abort must not wait for the stage to drain. A driver that cannot be
+    // interrupted promptly (a guest CLI that never returns, a provider that stops
+    // answering) would otherwise hold the whole run hostage: Esc set
+    // `abortRequested`, but `Promise.allSettled` below still awaited every member,
+    // which is exactly "I pressed Esc and nothing happened". The members keep
+    // running in the background until their own interrupt lands; the run moves on.
+    const abortedEarly = await new Promise<true | null>((resolve) => {
+      if (this.abortRequested) return resolve(true);
+      this.abortWaiters.add(() => resolve(true));
+      void members.then(() => resolve(null));
+    });
+    this.abortWaiters.clear();
+    if (abortedEarly || this.abortRequested) {
+      // Do not leave the stage's promise unhandled: its members still reject when
+      // their interrupts land.
+      void members.catch(() => undefined);
+      // A deliberate abort is not a failed audit. The interrupt rejects each
+      // member's `prompt`, so without this an Esc during a concurrent stage was
+      // reported as "[concurrency] a concurrent audit failed: the turn was
+      // interrupted", and the stage recorded a BLOCKED verdict for a gate nobody
+      // judged.
+      this.persist();
+      return;
+    }
+    const settled = await members;
 
     let blocked = false;
     for (const outcome of settled) {
