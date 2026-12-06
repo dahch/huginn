@@ -55,6 +55,13 @@ export const worldChangeSchema = z.object({
 export const resumeCursorSchema = z.object({
   iteration: z.number(),
   phase: z.string(),
+  /**
+   * Every phase of the step that was in flight, when that step was a concurrent
+   * stage (ADR-80). `phase` stays the first one, so a reader that predates the
+   * stage concept still sees a usable cursor; a killed stage must be replayed as
+   * a whole, which is what this list is for.
+   */
+  phases: z.array(z.string()).optional(),
   at: z.string(),
   sandboxBranch: z.string().optional(),
   sandboxPath: z.string().optional(),
@@ -92,6 +99,12 @@ export const stateSchema = z.object({
   models: z.object({
     thinker: z.string(),
     executor: z.string(),
+    /**
+     * The judge role (ADR-80). Optional so a state file written before the role
+     * existed still parses; a missing judge means "follow the executor", which
+     * is where `REVIEW`/`SECURE_CHECK` ran until the role landed.
+     */
+    judge: z.string().optional(),
   }),
   mode: z.enum(["auto", "supervised"]),
   currentIteration: z.number(),
