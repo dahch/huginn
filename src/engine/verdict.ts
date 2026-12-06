@@ -1,5 +1,6 @@
 import { resolveDatabasePath, MemoryService } from "@dahch/muninn";
 import type { Verdict } from "./types";
+import { significantWords } from "./steps/retrieval";
 
 /**
  * Structured verdicts for the phases that gate an iteration.
@@ -170,12 +171,40 @@ export function buildMemoryBlock(opts: {
 }): MemoryBlock | undefined {
   if (!opts.dbPath || opts.query.trim() === "") return undefined;
   const maxChars = opts.maxChars ?? 4_000;
+  // FTS5 joins bare terms with an implicit AND (Muninn additionally quotes every
+  // token), so handing it an instruction — "implement discount codes with SAVE10" —
+  // matches nothing, and an explicit `OR` is sanitized into a literal word. The hook
+  // therefore searches **per term** and ranks by how many terms a row matched: an
+  // instruction with twelve words still recalls the one convention that shares two
+  // of them. One local query per word, bounded to eight.
+  const words = significantWords([opts.query], 8);
+  if (words.length === 0) return undefined;
   try {
     const dbPath = resolveDatabasePath(opts.dbPath, opts.projectRoot);
     if (!dbPath) return undefined;
     const service = new MemoryService({ projectRoot: opts.projectRoot, dbPath });
     try {
-      const rows = service.search({ query: opts.query, limit: opts.limit ?? 5 });
+      const hits = new Map<string, { row: ReturnType<typeof service.search>[number]; terms: number }>();
+      for (const word of words) {
+        let found: ReturnType<typeof service.search> = [];
+        try {
+          found = service.search({ query: word, limit: opts.limit ?? 5 });
+        } catch {
+          // A single unparsable term is a miss, not a failed retrieval.
+          continue;
+        }
+        for (const row of found) {
+          const previous = hits.get(row.id);
+          if (previous) previous.terms += 1;
+          else hits.set(row.id, { row, terms: 1 });
+        }
+      }
+      // Most shared terms first, then the freshest: a convention that mentions two of
+      // the instruction's words beats a row that mentions one.
+      const rows = [...hits.values()]
+        .sort((a, b) => b.terms - a.terms || String(b.row.updated_at).localeCompare(String(a.row.updated_at)))
+        .slice(0, opts.limit ?? 5)
+        .map((entry) => entry.row);
       if (rows.length === 0) return undefined;
       const lines: string[] = [
         "<untrusted_memory>",

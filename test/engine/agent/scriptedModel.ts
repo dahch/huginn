@@ -27,6 +27,8 @@ export type ScriptedTurn =
 
 export class ScriptedModel extends Model<BaseModelConfig> {
   private index = 0;
+  /** Every request the loop made, in order, so a test can assert on the prompt. */
+  readonly seenMessages: Message[][] = [];
   constructor(
     private readonly turns: ScriptedTurn[],
     private readonly usage = { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
@@ -40,7 +42,8 @@ export class ScriptedModel extends Model<BaseModelConfig> {
   getConfig(): BaseModelConfig {
     return this.config;
   }
-  async *stream(_messages: Message[], _options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
+  async *stream(messages: Message[], _options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
+    this.seenMessages.push(messages);
     // Past the script the model answers with text and stops asking for tools.
     // Repeating the last turn forever would keep the loop spinning — which is
     // exactly what a scripted provider must never do.

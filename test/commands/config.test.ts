@@ -127,6 +127,23 @@ describe("huginn config set", () => {
     expect(autoOutput).toContain("detected from PATH at launch");
   });
 
+  it("persists the native runtime, which has no provisioning row", async () => {
+    // `native` is a runtime but not an `AgentTarget` (ADR-77): it must survive the
+    // store round-trip even though `huginn setup` has nothing to write for it.
+    const env = makeEnv();
+    const output = await invoke(env, "set", { "--agent": "native" });
+    expect(output).toContain("agent    = native");
+    const onDisk = JSON.parse(readFileSync(getProjectConfigPath(env.project), "utf8")) as {
+      agent?: string;
+    };
+    expect(onDisk.agent).toBe("native");
+    // And a launch reads it back instead of falling through to detection.
+    const { resolveAgent } = await import("../../src/engine/agent/registry.js");
+    expect(
+      await resolveAgent({ projectConfig: { agent: onDisk.agent }, env: { PATH: "" } }),
+    ).toBe("native");
+  });
+
   it("rejects an unknown --agent without writing anything", async () => {
     const env = makeEnv();
 

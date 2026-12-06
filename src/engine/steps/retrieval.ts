@@ -50,7 +50,16 @@ const STOPWORDS = new Set([
   "para", "como", "cuando", "desde", "debe", "solo", "cada", "este", "esta", "pero", "donde",
 ]);
 
-function significantWords(values: string[], max: number): string[] {
+/**
+ * The words worth searching an FTS5 index for.
+ *
+ * Exported because the native runtime needs the same treatment (ADR-77): FTS5 treats
+ * several bare terms as an implicit AND, so handing it a whole instruction — "implement
+ * discount codes with SAVE10" — matches nothing, while `discount OR save10` matches the
+ * row that matters. Keeping one tokenizer is what stops the two retrieval paths from
+ * disagreeing about what a query is.
+ */
+export function significantWords(values: string[], max: number): string[] {
   const words: string[] = [];
   const seen = new Set<string>();
   for (const value of values) {
