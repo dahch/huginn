@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import type { CycleEngine } from "../engine/cycle";
 import type { RunConfig } from "../config";
@@ -11,6 +11,7 @@ import type { PromotionRecord } from "../state/schema";
 import { phasesForProfile, type ProfileName } from "../engine/profiles";
 import { sanitizeTerminalText } from "../util/text";
 import { THEME, mcpStatusToken } from "./theme.js";
+import { headerRoleCells } from "./sessionContext.js";
 import { TWO_RAVENS, ravenBlink, ravenMood, type RavenMood } from "../brand.js";
 import { idleAgentPhrase } from "./feedback.js";
 import { EVIDENCE_GLYPHS, STATUS_GLYPHS } from "./glyphs.js";
@@ -876,17 +877,30 @@ function HeaderCard({
   const phaseBudget = Math.max(6, Math.min(22, Math.floor(rowWidth * 0.24)));
   const safePhase = headerValue(currentPhase, phaseBudget);
   const usedLeft = phaseLabel.length + safePhase.length + durationLabel.length;
-  // Models live in the right cell of the phase row: labels + both ids must fit.
-  const modelLabels = "thinker: ".length + " · executor: ".length;
-  const modelRoom = rowWidth - usedLeft - gap - modelLabels - 2;
-  const bothModels = modelRoom >= 16;
-  const modelBudget = Math.max(4, bothModels ? Math.ceil(modelRoom / 2) : 0);
-  const thinkerName = (cfg.thinker ?? "").split("/").pop() ?? "";
-  const executorName = (cfg.executor ?? "").split("/").pop() ?? "";
-  const safeThinker = bothModels ? headerValue(thinkerName, modelBudget) : "";
-  const executorBudget = modelRoom - safeThinker.length;
-  const safeExecutor =
-    bothModels && executorBudget >= 4 ? headerValue(executorName, executorBudget) : "";
+  // Models live in the right cell of the phase row. The three ROLES are what the
+  // cycle actually runs (ADR-80) — the judge is not decoration, it is the model
+  // that reviews the increment — so the run header paints the same cells the live
+  // console does, through the same pure layout function. Only the *short* id is
+  // shown (the provider prefix is the same for every role), which is what this
+  // row always did; `headerRoleCells` owns the budget and the "judge follows the
+  // executor" collapse.
+  const roleRoom = Math.max(0, rowWidth - usedLeft - gap);
+  const shortId = (reference: string | undefined): string =>
+    (reference ?? "").split("/").pop() ?? "";
+  const roleCells = headerRoleCells(
+    [
+      { role: "thinker", model: shortId(cfg.thinker), ...(cfg.reasoning?.thinker ? { effort: cfg.reasoning.thinker } : {}) },
+      { role: "executor", model: shortId(cfg.executor), ...(cfg.reasoning?.executor ? { effort: cfg.reasoning.executor } : {}) },
+      {
+        role: "judge",
+        model: shortId(cfg.judge ?? cfg.executor),
+        ...(cfg.reasoning?.judge ? { effort: cfg.reasoning.judge } : {}),
+        ...(shortId(cfg.judge ?? cfg.executor) === shortId(cfg.executor) ? { inherits: true } : {}),
+      },
+    ],
+    roleRoom,
+    gap,
+  );
 
   const rows: React.ReactNode[][] = [
     [
@@ -941,21 +955,16 @@ function HeaderCard({
       </Text>
       <Text color={THEME.muted}>{durationLabel}</Text>
     </>,
-    ...(safeThinker
-      ? [
-          <>
-            <Text color={THEME.muted}>thinker: </Text>
-            <Text color={THEME.thinker} wrap="truncate">
-              {safeThinker}
-            </Text>
-            {safeExecutor ? (
-              <Text key="executor" color={THEME.info} wrap="truncate">
-                {` · executor: ${safeExecutor}`}
-              </Text>
-            ) : null}
-          </>,
-        ]
-      : []),
+    ...roleCells.map((cell) => (
+      <React.Fragment key={cell.role}>
+        <Text color={THEME.muted}>{cell.label}</Text>
+        <Text color={THEME[cell.role]} wrap="truncate">
+          {cell.model}
+          {cell.effort ? ` · ${cell.effort}` : null}
+          {cell.sharedWith ? ` · ${cell.sharedWith}` : null}
+        </Text>
+      </React.Fragment>
+    )),
   ]);
 
   return <RavenHeader plan={plan} rows={rows} mood={mood} blink={blink} />;
