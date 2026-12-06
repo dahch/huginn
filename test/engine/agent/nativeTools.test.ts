@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeToolset, formatCommandOutcome } from "../../../src/engine/agent/native/tools";
+import { tool as sdkTool } from "@strands-agents/sdk";
 
 /**
  * The tools are the only door to the filesystem and the shell, so these cases
@@ -41,26 +42,26 @@ function makeToolset(options: Partial<ConstructorParameters<typeof NativeToolset
 
 describe("native toolset: the work", () => {
   it("registers exactly the seven declared tools", () => {
-    const names = (makeToolset().tools() as Callable[]).map((tool) => tool.name).sort();
+    const names = (makeToolset().tools(sdkTool) as Callable[]).map((tool) => tool.name).sort();
     expect(names).toEqual(
       ["edit_file", "list_dir", "read_file", "run_command", "search_files", "write_file"].sort(),
     );
   });
 
   it("reads a file through the tool", async () => {
-    const text = await call(makeToolset().tools(), "read_file", { path: "src/cart.ts" });
+    const text = await call(makeToolset().tools(sdkTool), "read_file", { path: "src/cart.ts" });
     expect(text).toContain("export const total = 0;");
   });
 
   it("writes a file through the tool and reports the bytes", async () => {
-    const tools = makeToolset().tools();
+    const tools = makeToolset().tools(sdkTool);
     const message = await call(tools, "write_file", { path: "src/discount.ts", content: "export const x = 1;\n" });
     expect(message).toContain("created src/discount.ts");
     expect(readFileSync(join(workspace, "src", "discount.ts"), "utf8")).toBe("export const x = 1;\n");
   });
 
   it("edits a file through the tool", async () => {
-    const tools = makeToolset().tools();
+    const tools = makeToolset().tools(sdkTool);
     await call(tools, "write_file", { path: "src/e.ts", content: "const a = 1;\n" });
     const message = await call(tools, "edit_file", { path: "src/e.ts", old_string: "1", new_string: "2" });
     expect(message).toContain("edited");
@@ -68,23 +69,23 @@ describe("native toolset: the work", () => {
   });
 
   it("lists a directory through the tool", async () => {
-    const text = await call(makeToolset().tools(), "list_dir", { path: "src" });
+    const text = await call(makeToolset().tools(sdkTool), "list_dir", { path: "src" });
     expect(text).toContain("cart.ts");
   });
 
   it("searches through the tool", async () => {
-    const text = await call(makeToolset().tools(), "search_files", { query: "total" });
+    const text = await call(makeToolset().tools(sdkTool), "search_files", { query: "total" });
     expect(text).toContain("src/cart.ts:1");
   });
 
   it("runs a command with the workspace as its working directory", async () => {
-    const text = await call(makeToolset().tools(), "run_command", { command: "pwd" });
+    const text = await call(makeToolset().tools(sdkTool), "run_command", { command: "pwd" });
     expect(text).toContain("exit: 0");
     expect(text).toContain("stdout:");
   });
 
   it("reports a non-zero exit instead of throwing, so the model can read it", async () => {
-    const text = await call(makeToolset().tools(), "run_command", { command: "exit 3" });
+    const text = await call(makeToolset().tools(sdkTool), "run_command", { command: "exit 3" });
     expect(text).toContain("exit: 3");
   });
 });
@@ -92,7 +93,7 @@ describe("native toolset: the work", () => {
 describe("native toolset: the policy refuses before the work", () => {
   it("does not write outside the workspace, and says so", async () => {
     const toolset = makeToolset();
-    const message = await call(toolset.tools(), "write_file", { path: "../../escape.ts", content: "x" });
+    const message = await call(toolset.tools(sdkTool), "write_file", { path: "../../escape.ts", content: "x" });
     expect(message).toContain("refused by huginn policy");
     expect(message).toContain("path-outside-workspace");
     // The ledger is the proof: a denied call exists, and the file does not.
@@ -104,7 +105,7 @@ describe("native toolset: the policy refuses before the work", () => {
   it("does not run a denied command", async () => {
     const toolset = makeToolset();
     const marker = join(workspace, "should-not-exist.txt");
-    const message = await call(toolset.tools(), "run_command", {
+    const message = await call(toolset.tools(sdkTool), "run_command", {
       command: `sudo touch ${marker}`,
     });
     expect(message).toContain("refused");
@@ -113,7 +114,7 @@ describe("native toolset: the policy refuses before the work", () => {
 
   it("refuses writes in a read-only phase, naming the phase", async () => {
     const toolset = makeToolset({ phase: "REVIEW" });
-    const message = await call(toolset.tools(), "write_file", { path: "src/x.ts", content: "x" });
+    const message = await call(toolset.tools(sdkTool), "write_file", { path: "src/x.ts", content: "x" });
     expect(message).toContain("read-only");
     expect(message).toContain("REVIEW");
     expect(toolset.ledger.at(-1)?.outcome).toBe("denied");
@@ -121,14 +122,14 @@ describe("native toolset: the policy refuses before the work", () => {
 
   it("still allows reads in a read-only phase", async () => {
     const toolset = makeToolset({ phase: "SECURE_CHECK" });
-    const text = await call(toolset.tools(), "read_file", { path: "src/cart.ts" });
+    const text = await call(toolset.tools(sdkTool), "read_file", { path: "src/cart.ts" });
     expect(text).toContain("total");
     expect(toolset.ledger.at(-1)?.outcome).toBe("ok");
   });
 
   it("enforces the call budget and reports it", async () => {
     const toolset = makeToolset({ config: { maxToolCallsPerPhase: 1 } });
-    const tools = toolset.tools();
+    const tools = toolset.tools(sdkTool);
     await call(tools, "read_file", { path: "src/cart.ts" });
     const second = await call(tools, "read_file", { path: "src/cart.ts" });
     expect(second).toContain("budget");
@@ -137,14 +138,14 @@ describe("native toolset: the policy refuses before the work", () => {
 
   it("records an error outcome when the tool itself fails", async () => {
     const toolset = makeToolset();
-    await expect(call(toolset.tools(), "read_file", { path: "src/missing.ts" })).rejects.toThrow();
+    await expect(call(toolset.tools(sdkTool), "read_file", { path: "src/missing.ts" })).rejects.toThrow();
     expect(toolset.ledger.at(-1)?.outcome).toBe("error");
   });
 
   it("streams every call to onCall in order", async () => {
     const seen: string[] = [];
     const toolset = makeToolset({ onCall: (call) => seen.push(`${call.ordinal}:${call.name}:${call.outcome}`) });
-    const tools = toolset.tools();
+    const tools = toolset.tools(sdkTool);
     await call(tools, "read_file", { path: "src/cart.ts" });
     await call(tools, "write_file", { path: "../../no.ts", content: "x" });
     expect(seen).toEqual(["1:read_file:ok", "2:write_file:denied"]);
@@ -154,7 +155,7 @@ describe("native toolset: the policy refuses before the work", () => {
 describe("native toolset: resilience", () => {
   it("bounds a runaway command's output instead of flooding the context", async () => {
     const toolset = makeToolset();
-    const text = await call(toolset.tools(), "run_command", {
+    const text = await call(toolset.tools(sdkTool), "run_command", {
       command: "head -c 60000 /dev/zero | tr '\\0' 'a'",
     });
     expect(text).toContain("chars omitted");
@@ -162,7 +163,7 @@ describe("native toolset: resilience", () => {
 
   it("times out a command and says it did", async () => {
     const toolset = makeToolset({ commandTimeoutMs: 250 });
-    const text = await call(toolset.tools(), "run_command", { command: "sleep 5" });
+    const text = await call(toolset.tools(sdkTool), "run_command", { command: "sleep 5" });
     expect(text).toContain("timed out");
   });
 

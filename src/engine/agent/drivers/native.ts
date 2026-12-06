@@ -8,8 +8,7 @@ import type {
 } from "../port";
 import type { ModelCatalog, PromptResult } from "../types";
 import { resolveDatabasePath } from "@dahch/muninn";
-import { InterventionHandler, InterventionActions } from "@strands-agents/sdk";
-import type { BeforeToolCallEvent } from "@strands-agents/sdk";
+import type { BeforeToolCallEvent, InterventionHandler } from "@strands-agents/sdk";
 import { z } from "zod";
 import { homedir } from "node:os";
 import { readPolicyFile } from "../native/fs";
@@ -271,6 +270,20 @@ export function nativeSystemPrompt(opts: {
 }
 
 /**
+ * The intervention action shapes, spelled literally.
+ *
+ * The SDK exports constructors (`InterventionActions.proceed()`), but importing
+ * them would load the SDK whenever the driver module is loaded — and the driver is
+ * imported statically by `registry.ts`, so every `huginn --help` would pay for a
+ * runtime it is not using. These are the same tagged objects the constructors
+ * return, and the SDK only ever reads `type` and the payload.
+ */
+const PROCEED = { type: "proceed" } as const;
+const denyAction = (reason: string) => ({ type: "deny" as const, reason });
+const confirmAction = (prompt: string, response: unknown) =>
+  ({ type: "confirm" as const, prompt, response }) as never;
+
+/**
  * The one intervention the native runtime registers: ask the engine before an
  * irreversible call, when the run asked to be asked.
  *
@@ -282,42 +295,48 @@ export function nativeSystemPrompt(opts: {
  * The handler returns a *preemptive* `response`, so the SDK does not have to pause
  * the loop and resume it: the engine's decision broker already blocks inside the
  * prompt, and a nested interrupt would need a second resume protocol.
+ *
+ * **Built at session time, from the already-loaded SDK.** The class has to extend
+ * the SDK's `InterventionHandler`: the registry decides which lifecycle hooks to
+ * install by comparing each method against `InterventionHandler.prototype`, so a
+ * plain object with only `beforeToolCall` leaves the other four "overridden but
+ * missing", and the first dispatch calls an undefined method — which `onError:
+ * "deny"` correctly turns into a refusal of the whole invocation. Subclassing
+ * avoids that, and taking the base as a parameter keeps `native.ts` free of a
+ * load-time SDK import (only `import type` remains).
  */
-class NativePermissionIntervention extends InterventionHandler {
-  readonly name = "huginn-permissions";
-  /** A broken ask fails closed: an unanswered permission denies (ADR-3). */
-  readonly onError = "deny" as const;
+function makePermissionIntervention(
+  Base: typeof InterventionHandler,
+  mode: "auto" | "ask" | "deny",
+  ask: (request: { id: string; title: string; detail?: string }) => Promise<
+    "allow-once" | "allow-always" | "deny"
+  >,
+): InterventionHandler {
+  return new (class extends Base {
+    readonly name = "huginn-permissions";
+    /** A broken ask fails closed: an unanswered permission denies (ADR-3). */
+    readonly onError = "deny" as const;
 
-  constructor(
-    private readonly mode: "auto" | "ask" | "deny",
-    private readonly ask: (request: {
-      id: string;
-      title: string;
-      detail?: string;
-    }) => Promise<"allow-once" | "allow-always" | "deny">,
-  ) {
-    super();
-  }
-
-  override async beforeToolCall(event: BeforeToolCallEvent) {
-    if (this.mode === "auto") return InterventionActions.proceed();
-    const tool = event.toolUse.name;
-    // Reads are not a permission question: asking about every `read_file` turns
-    // `--permissions ask` into a keystroke tax nobody accepts. The mode governs
-    // the tools that change something.
-    if (!WRITE_OR_EXEC_TOOLS.has(tool)) return InterventionActions.proceed();
-    if (this.mode === "deny") {
-      return InterventionActions.deny(`--permissions deny refused ${tool}`);
+    async beforeToolCall(event: BeforeToolCallEvent) {
+      if (mode === "auto") return PROCEED;
+      const tool = event.toolUse.name;
+      // Reads are not a permission question: asking about every `read_file` turns
+      // `--permissions ask` into a keystroke tax nobody accepts. The mode governs
+      // the tools that change something.
+      if (!WRITE_OR_EXEC_TOOLS.has(tool)) return PROCEED;
+      if (mode === "deny") {
+        return denyAction(`--permissions deny refused ${tool}`);
+      }
+      const detail = permissionDetail(event.toolUse.input);
+      let decision: "allow-once" | "allow-always" | "deny";
+      try {
+        decision = await ask({ id: event.toolUse.toolUseId, title: `${tool} ${detail}`, detail });
+      } catch {
+        return denyAction(`${tool} was not approved`);
+      }
+      return confirmAction(`Allow ${tool}?`, decision !== "deny");
     }
-    const detail = permissionDetail(event.toolUse.input);
-    let decision: "allow-once" | "allow-always" | "deny";
-    try {
-      decision = await this.ask({ id: event.toolUse.toolUseId, title: `${tool} ${detail}`, detail });
-    } catch {
-      return InterventionActions.deny(`${tool} was not approved`);
-    }
-    return InterventionActions.confirm(`Allow ${tool}?`, { response: decision !== "deny" });
-  }
+  })();
 }
 
 /** The tools `--permissions ask|deny` governs. */
@@ -472,7 +491,11 @@ export function createNativePort(
       });
       if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
 
-      const { Agent } = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");
+      // The ONE place the SDK is loaded. Everything above this line runs on a
+      // machine that may never use `native`, and must not pay for it: the module
+      // is 107 ms of import locally and several seconds on a cold CI filesystem.
+      const sdk = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");
+      const { Agent } = sdk;
       const calls: RecordedToolCall[] = [];
       const toolset = new NativeToolset({
         workspaceRoot,
@@ -513,7 +536,7 @@ export function createNativePort(
 
       const agent = new Agent({
         model: built.model as never,
-        tools: toolset.tools() as never,
+        tools: toolset.tools(sdk.tool as never) as never,
         systemPrompt: nativeSystemPrompt({
           workspaceRoot,
           ...(phase !== undefined ? { phase } : {}),
@@ -534,13 +557,17 @@ export function createNativePort(
         ...(sessionOptions.onPermission
           ? {
               interventions: [
-                new NativePermissionIntervention(sessionOptions.permissions ?? "auto", sessionOptions.onPermission),
+                makePermissionIntervention(
+                  sdk.InterventionHandler,
+                  sessionOptions.permissions ?? "auto",
+                  sessionOptions.onPermission,
+                ),
               ],
             }
           : sessionOptions.permissions === "deny"
             ? {
                 interventions: [
-                  new NativePermissionIntervention("deny", async () => "deny" as const),
+                  makePermissionIntervention(sdk.InterventionHandler, "deny", async () => "deny" as const),
                 ],
               }
             : {}),

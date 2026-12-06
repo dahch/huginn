@@ -1,4 +1,3 @@
-import { tool } from "@strands-agents/sdk";
 import { z } from "zod";
 import path from "node:path";
 import { runVerificationCommand, type VerificationCommandResult } from "../../verify";
@@ -26,6 +25,20 @@ import { editTextFile, listDirectory, readTextFile, searchFiles, writeTextFile }
  *    iteration's receipt. That list is the difference between "the agent says it
  *    did not touch `~/.zshrc`" and "the engine refused the write".
  */
+
+/**
+ * The slice of the SDK this module needs.
+ *
+ * Structural, so `tools.ts` stays free of the SDK import and a test can pass the
+ * real factory or a stand-in.
+ */
+export type ToolFactory = (config: {
+  name: string;
+  description?: string;
+  inputSchema?: z.ZodType;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  callback: (input: any, context?: any) => unknown;
+}) => unknown;
 
 /** One tool call as the receipt records it. */
 export interface RecordedToolCall {
@@ -180,14 +193,19 @@ export class NativeToolset {
   }
 
   /**
-   * The five tools, as the SDK's `tool()` factory wants them.
+   * The six tools, built with the SDK's `tool()` factory.
+   *
+   * The factory is **passed in** rather than imported: this module must not pull
+   * `@strands-agents/sdk` at load time, because `registry.ts` imports the driver
+   * statically and every CLI invocation — and every test file that touches the
+   * registry — would pay the SDK's module cost for a runtime it is not using
+   * (measured: 107 ms of import for a `--help`).
    *
    * Descriptions are written for a model: they say when to use the tool and what
-   * the alternative is, because that is the part a model actually acts on. The
-   * zod schemas are the JSON Schema the provider sees, so the bounds live there
-   * too.
+   * the alternative is, because that is the part a model actually acts on. The zod
+   * schemas are the JSON Schema the provider sees, so the bounds live there too.
    */
-  tools() {
+  tools(tool: ToolFactory): unknown[] {
     const self = this;
 
     const readFile = tool({
