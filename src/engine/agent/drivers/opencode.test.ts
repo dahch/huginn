@@ -205,4 +205,32 @@ describe("createOpencodePort", () => {
     await session.close();
     expect(state.aborts).toEqual(["ses_1"]);
   });
+  it("sends the turn's thinking effort in the prompt body (ADR-80)", async () => {
+    // `capabilities.reasoningEffort` is a promise: the level the caller picked must
+    // travel with the turn, not only with the session. The driver forwarded the
+    // model and the timeout but dropped the effort, so `--reasoning judge=high`
+    // was decorative on opencode. Asserted on the body the SDK client receives.
+    const { client, state } = fakeClient([{ type: "session.idle", properties: { sessionID: "ses_1" } }]);
+    const bodies: Array<Record<string, unknown>> = [];
+    const promptSpy = client.session.prompt as unknown as (p: { body?: Record<string, unknown> }) => Promise<unknown>;
+    const port = createOpencodePort({ client });
+    const session = await port.createSession({ title: "REVIEW", model: "anthropic/claude-3-7-sonnet" });
+    const original = client.session.prompt;
+    (client.session as { prompt: unknown }).prompt = async (params: never) => {
+      const p = params as { body?: Record<string, unknown> };
+      if (p.body) bodies.push(p.body);
+      return promptSpy.call(client.session, params);
+    };
+    try {
+      await session.prompt({ text: "review it", reasoning: "high" });
+    } finally {
+      (client.session as { prompt: unknown }).prompt = original;
+      await session.close();
+    }
+    void state;
+    expect(bodies.length).toBeGreaterThan(0);
+    expect(bodies[0]!.reasoning).toBe("high");
+  });
+
+
 });

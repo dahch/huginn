@@ -1,11 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNativePort, nativeSystemPrompt } from "../../../src/engine/agent/drivers/native";
 import { ScriptedModel, type ScriptedTurn } from "./scriptedModel";
 import type { RuntimeEvent } from "../../../src/engine/agent/port";
+import { CycleEngine } from "../../../src/engine/cycle";
+import { LiveEngine } from "../../../src/engine/liveMode";
+import { createRuntimeSink } from "../../../src/engine/runtimeEvents";
+import { events } from "../../../src/engine/engineEvents";
+import { git } from "../../../src/engine/diff";
+import type { RunConfig } from "../../../src/config";
+import type { Iteration } from "../../../src/plan/types";
+
+/** A green audit report: the shared shape of a passing SECURE_CHECK / REVIEW. */
+const GREEN_AUDIT = [
+  "## Audit Report",
+  "",
+  "### Audit status: 🟢 PASS",
+  "",
+  "No blocking findings.",
+].join("\n");
 
 /**
  * The native runtime, driven end to end by a **real** SDK `Agent` loop over a
@@ -458,3 +474,370 @@ describe("native runtime: the system prompt", () => {
     expect(prompt).toContain("Project memory is injected automatically");
   });
 });
+describe("native runtime: the prompt contract is honoured, not just declared", () => {
+  /**
+   * These three assertions are the regression guard for a real defect: the driver
+   * read `sessionOptions` only, so `request.model`, `request.timeoutMs` and the
+   * per-turn effort were silently dropped. Every other driver honours them, and a
+   * cycle therefore ran `REVIEW` on the author's model while the console named a
+   * model no request ever used.
+   */
+
+  it("uses the model the turn names, not only the one the session opened with", async () => {
+    const models: string[] = [];
+    const turns: ScriptedTurn[] = [{ kind: "text", text: "reviewed" }];
+    const port = createNativePort(
+      { projectPath: workspace },
+      {
+        buildModel: async (reference) => {
+          models.push(reference);
+          return {
+            ok: true,
+            model: new ScriptedModel([...turns]),
+            provider: { id: "scripted", label: "Scripted", kind: "openai", apiKeyEnv: [], models: [] },
+            modelId: reference,
+          };
+        },
+      },
+    );
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: workspace,
+      model: "scripted/executor",
+    });
+    // The engine sends the judge's model on the REVIEW turn (ADR-80).
+    await session.prompt({ text: "review it", model: "scripted/judge" });
+    await session.close();
+
+    expect(models).toContain("scripted/executor");
+    expect(models).toContain("scripted/judge");
+  });
+
+  it("builds one model per reference, so a repeated turn does not rebuild it", async () => {
+    const built: string[] = [];
+    const port = createNativePort(
+      { projectPath: workspace },
+      {
+        buildModel: async (reference) => {
+          built.push(reference);
+          return {
+            ok: true,
+            model: new ScriptedModel([{ kind: "text", text: "ok" }]),
+            provider: { id: "scripted", label: "Scripted", kind: "openai", apiKeyEnv: [], models: [] },
+            modelId: reference,
+          };
+        },
+      },
+    );
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: workspace,
+      model: "scripted/executor",
+    });
+    await session.prompt({ text: "one", model: "scripted/judge" });
+    await session.prompt({ text: "two", model: "scripted/judge" });
+    await session.close();
+
+    // The session's own model is built once, and the judge's once — not per turn.
+    expect(built.filter((id) => id === "scripted/judge")).toHaveLength(1);
+    expect(built.filter((id) => id === "scripted/executor")).toHaveLength(1);
+  });
+
+  it("fails the turn, naming it, when the turn's model cannot be built", async () => {
+    const port = createNativePort(
+      { projectPath: workspace },
+      {
+        buildModel: async (reference) =>
+          reference === "scripted/judge"
+            ? { ok: false as const, reason: "no credentials for that provider" }
+            : {
+                ok: true as const,
+                model: new ScriptedModel([{ kind: "text", text: "ok" }]),
+                provider: { id: "scripted", label: "Scripted", kind: "openai" as const, apiKeyEnv: [], models: [] },
+                modelId: reference,
+              },
+      },
+    );
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: workspace,
+      model: "scripted/executor",
+    });
+    await expect(
+      session.prompt({ text: "review", model: "scripted/judge" }),
+    ).rejects.toThrow(/scripted\/judge.*no credentials/s);
+    await session.close();
+  });
+
+  it("stops a turn that outlives its timeout, with a message that says so", async () => {
+    // A model that never finishes: the loop awaits it forever unless the requested
+    // wall clock aborts it. Before this, `phaseTimeoutMs` never reached the driver.
+    class HangingModel extends ScriptedModel {
+      // An async generator that yields nothing and never returns: the SDK loop
+      // parks on it exactly as it would on a stalled provider socket.
+      override async *stream(): AsyncIterable<never> {
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+      }
+    }
+    const port = createNativePort(
+      { projectPath: workspace },
+      {
+        buildModel: async (reference) => ({
+          ok: true,
+          model: new HangingModel([]) as never,
+          provider: { id: "scripted", label: "Scripted", kind: "openai", apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: workspace,
+      model: "scripted/slow",
+    });
+    await expect(session.prompt({ text: "work", timeoutMs: 40 })).rejects.toThrow(
+      /timed out after 40ms/,
+    );
+    await session.close();
+  });
+});
+
+
+describe("native runtime: a role's model actually reaches the provider", () => {
+  it("builds the judge's model for the audits instead of reusing the executor's", async () => {
+    // End-to-end through the real `CycleEngine` with the real native port: the
+    // engine opens SECURE_CHECK and REVIEW with `models.judge`, and before this
+    // fix the driver ignored `request.model` — so the judge's model was never
+    // built at all and the author reviewed its own work (ADR-80 flattened).
+    //
+    // The assertion is on what the *provider seam* was asked to build, which is
+    // the only place that can distinguish "the judge ran" from "the judge's name
+    // was printed".
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-roles-"));
+    git(dir, ["init", "-q"]);
+    const builtFor: string[] = [];
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => {
+          builtFor.push(reference);
+          return {
+            ok: true as const,
+            model: new ScriptedModel([
+              { kind: "structured", value: { verdict: "pass", summary: "ok", findings: [] } },
+              { kind: "text", text: GREEN_AUDIT },
+            ]) as never,
+            provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+            modelId: reference,
+          };
+        },
+      },
+    );
+    const cfg: RunConfig = {
+      projectPath: dir,
+      planPath: join(dir, "plan.md"),
+      specPath: join(dir, "spec.md"),
+      adrPath: join(dir, "adr.md"),
+      thinker: "p/thinker",
+      executor: "p/executor",
+      judge: "p/judge",
+      mode: "auto",
+      permissions: "auto",
+      maxRetries: 0,
+      tui: false,
+      port: 0,
+      serverTimeoutMs: 1000,
+      phaseTimeoutMs: 30_000,
+      ignorePlanChanges: false,
+      sandbox: false,
+      profile: "quality",
+    };
+    const plan = {
+      content: "# Plan\n",
+      iterations: [{ index: 1, title: "Scaffold", prompt: "work", startLine: 1 } as Iteration],
+    };
+    const off = events.on("decision", () => {});
+    try {
+      const engine = new CycleEngine({ cfg, plan, runtime: port });
+      await engine.run();
+    } finally {
+      off();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // The executor's model is the session's seed; the judge's model can only come
+    // from a turn naming it, which is exactly what used to be dropped.
+    expect(builtFor).toContain("p/executor");
+    expect(builtFor).toContain("p/judge");
+    // The cache is per *session*, and the engine opens one session per phase, so
+    // the two judge-owned audits build the judge model once each. Reuse within a
+    // session is covered by the "one model per reference" case above; claiming
+    // cross-phase reuse here would be claiming a cache this driver does not have.
+    expect(builtFor.filter((id) => id === "p/judge").length).toBeGreaterThanOrEqual(1);
+  }, 30_000);
+});
+
+describe("native runtime in the live console", () => {
+  it("sends the live turn on the thinker's model, which the header shows", async () => {
+    // The header paints `thinker/executor/judge` from the same `cfg` the live
+    // engine reads. Before the per-turn fix the driver ignored `request.model`,
+    // so the console could name the thinker and silently call the executor — the
+    // exact mismatch the user saw in Command Code's usage table. This asserts on
+    // the provider seam, which is the only place that can tell them apart.
+    const builtFor: string[] = [];
+    const port = createNativePort(
+      { projectPath: workspace, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => {
+          builtFor.push(reference);
+          return {
+            ok: true as const,
+            model: new ScriptedModel([{ kind: "text", text: "live reply" }]) as never,
+            provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+            modelId: reference,
+          };
+        },
+      },
+    );
+    const live = new LiveEngine({
+      cfg: {
+        projectPath: workspace,
+        planPath: join(workspace, "plan.md"),
+        specPath: join(workspace, "spec.md"),
+        adrPath: join(workspace, "adr.md"),
+        thinker: "p/thinker",
+        executor: "p/executor",
+        judge: "p/judge",
+        mode: "auto",
+        permissions: "auto",
+        maxRetries: 0,
+        tui: false,
+        port: 0,
+        serverTimeoutMs: 1000,
+        phaseTimeoutMs: 10_000,
+        ignorePlanChanges: false,
+        sandbox: false,
+      },
+      runtime: port,
+    });
+    try {
+      const reply = await live.chat("hola");
+      expect(reply).toContain("live reply");
+    } finally {
+      await live.requestAbort();
+    }
+    // `sendBody` asks for the thinker's model; the driver must build that one.
+    expect(builtFor).toContain("p/thinker");
+  }, 20_000);
+});
+
+
+describe("native runtime: a phase reports what it is doing while it does it", () => {
+  it("streams tool activity, not only the final text", async () => {
+    // The run console's "live agent output" panel is fed by `phaseStream`, and the
+    // driver used to emit a tool event **only when the policy denied the call**.
+    // A phase that read, edited and ran commands therefore showed a blank panel
+    // for minutes — indistinguishable from a hang — and then one burst of prose.
+    // The ledger is the one path every call takes, so the pair is emitted there.
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-stream-"));
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n");
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: new ScriptedModel([
+            { kind: "tool", name: "read_file", input: { path: "src/a.ts" } },
+            { kind: "text", text: "done reading" },
+          ]) as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+
+    // The console path, end to end: driver → sink → the event the panel listens to.
+    const streamed: string[] = [];
+    const off = events.on("phaseStream", (event) => streamed.push(event.text));
+    try {
+      const session = await port.createSession({
+        title: "iter 1: EXECUTE",
+        directory: dir,
+        model: "p/x",
+        sink: createRuntimeSink({ streaming: true }),
+      });
+      try {
+        await session.prompt({ text: "read it" });
+      } finally {
+        await session.close();
+      }
+    } finally {
+      off();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // The call is announced *and* closed, with its detail, before the prose.
+    const joined = streamed.join("");
+    expect(joined).toContain("⚡ [tool: read_file] src/a.ts");
+    expect(joined).toContain("✓ [tool: read_file] completed");
+    expect(joined).toContain("done reading");
+    expect(joined.indexOf("read_file")).toBeLessThan(joined.indexOf("done reading"));
+  }, 20_000);
+});
+
+
+describe("native runtime: prose blocks do not run together", () => {
+  it("starts a new paragraph when a turn speaks again after a tool call", async () => {
+    // A real turn is several content blocks — answer, tool call, answer again —
+    // and the provider's deltas carry no separator between them. The console used
+    // to receive `…related files.` immediately followed by `Now I'll implement…`,
+    // which reads as one broken sentence. Each prose block after the first opens a
+    // paragraph of its own.
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-prose-"));
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n");
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: new ScriptedModel([
+            // Narration and the tool call in one turn, then the follow-up prose:
+            // exactly the two prose blocks the console used to glue together.
+            { kind: "textAndTool", text: "I'll inspect the files.", name: "read_file", input: { path: "src/a.ts" } },
+            { kind: "text", text: "Now I'll make the change." },
+          ]) as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    const streamed: string[] = [];
+    const off = events.on("phaseStream", (event) => streamed.push(event.text));
+    try {
+      const session = await port.createSession({
+        title: "iter 1: EXECUTE",
+        directory: dir,
+        model: "p/x",
+        sink: createRuntimeSink({ streaming: true }),
+      });
+      try {
+        await session.prompt({ text: "go" });
+      } finally {
+        await session.close();
+      }
+    } finally {
+      off();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const prose = streamed.join("");
+    // The two answers must not be adjacent: a paragraph break separates them.
+    expect(prose).toContain("I'll inspect the files.");
+    expect(prose).toContain("Now I'll make the change.");
+    expect(prose).not.toContain("files.Now");
+    expect(prose).toMatch(/files\.[\s\S]*\n\n[\s\S]*Now/);
+  }, 20_000);
+});
+
