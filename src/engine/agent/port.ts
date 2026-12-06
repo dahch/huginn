@@ -186,8 +186,25 @@ export interface RuntimeSessionOptions {
   readonly onQuestion?: QuestionHandler;
 }
 
+/**
+ * One turn's request.
+ *
+ * **Every field here is a per-turn decision, and a driver is expected to honour
+ * it.** `model` in particular is not advisory: the cycle opens a phase with the
+ * role's model (`thinker`/`executor`/`judge`, ADR-80) and sends the same model
+ * on the prompt so a driver that can switch per turn does. A driver that reads
+ * only the session's `model` collapses every role onto one model and lets the
+ * console name a model no request ever used — which is exactly the defect that
+ * made the native runtime's `REVIEW` run on the author's model.
+ *
+ * `agent` and `directory` are the two documented exceptions: `agent` names
+ * opencode's built-in `build` agent (other drivers ignore it), and `directory`
+ * is fixed when the session opens, because a turn that moved it would escape the
+ * policy the session was created with.
+ */
 export interface RuntimePromptRequest {
   readonly text: string;
+  /** The model this turn must use. A driver that can switch must switch. */
   readonly model?: string;
   /**
    * Per-turn thinking effort, when the driver supports it (ADR-80).

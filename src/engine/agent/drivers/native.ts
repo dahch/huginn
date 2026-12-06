@@ -143,12 +143,25 @@ export interface NativeRuntimeOptions {
 /** A live session over one SDK `Agent`. */
 interface NativeSessionState {
   readonly id: string;
-  readonly model: string;
+  /**
+   * The model the *next* turn will use. Mutable because a turn may name its own
+   * (`request.model`); it is the session's seed model until one does.
+   */
+  model: string;
   readonly directory: string;
   readonly phase?: PhaseName;
   readonly toolset: NativeToolset;
   readonly calls: RecordedToolCall[];
   abortController?: AbortController;
+  /**
+   * Rejects the turn in flight, so `interrupt()` actually stops it.
+   *
+   * The SDK's `cancelSignal` is advisory — tools and hooks read it, the model
+   * stream does not — so aborting the controller alone leaves a turn parked on a
+   * provider that never yields. This is the same reason the wall clock races the
+   * stream instead of trusting the signal.
+   */
+  cancelCurrentTurn?: (reason: Error) => void;
   lastUsage: { inputTokens: number; outputTokens: number };
 }
 
@@ -513,6 +526,32 @@ export function createNativePort(
       const built = await build(reference, sessionOptions.reasoning);
       if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
 
+      /**
+       * One built model per `provider/model` reference this session has used.
+       *
+       * A turn may name its own model (`RuntimePromptRequest.model`), and that is
+       * how a cycle runs `REVIEW` on the judge while everything else runs on the
+       * executor (ADR-80). Building a model is a provider construction, so the
+       * results are cached per reference: a whole cycle normally touches two.
+       *
+       * The *agent* is NOT rebuilt: `Agent.model` is a mutable field, and swapping
+       * it keeps the conversation, the tool registry and the ledger of the session
+       * intact — which is what makes "the model changed" different from "a
+       * different session started".
+       *
+       * The cache is per session on purpose. Hoisting it to the port would save one
+       * model construction per phase, and `buildModel` is a constructor call plus an
+       * already-loaded module import — cheap next to the model turn it precedes. A
+       * port-level cache would hold provider clients (and their keys) alive across
+       * sessions that may target different worktrees, which is a worse trade than
+       * the construction it saves.
+       */
+      const modelKey = (reference: string, effort: string | undefined): string =>
+        effort ? `${reference}\u0000${effort}` : reference;
+      const modelsByReference = new Map<string, unknown>([
+        [modelKey(reference, sessionOptions.reasoning), built.model],
+      ]);
+
       // The ONE place the SDK is loaded. Everything above this line runs on a
       // machine that may never use `native`, and must not pay for it: the module
       // is 107 ms of import locally and several seconds on a cold CI filesystem.
@@ -524,16 +563,33 @@ export function createNativePort(
         ...(phase !== undefined ? { phase } : {}),
         config: policyFile.config,
         commandTimeoutMs: 15 * 60_000,
+        // The console's live output panel is what a reader watches during a long
+        // phase; a driver that reports nothing is a blank panel for minutes, which
+        // reads as a hang. `onCall` fires *after* a call finishes, so the pair is
+        // emitted here rather than from the loop's own tool events: the ledger is
+        // the one place every call passes through, including a denied one.
+        //
+        // `tool.start` is emitted with the call's own detail the moment the ledger
+        // entry exists; `tool.end` closes it. Both are what the sink renders as
+        // `⚡ [tool: name] detail` / `✓ [tool: name] completed`.
         onCall: (call) => {
           calls.push(call);
-          if (call.outcome === "denied") {
-            sessionOptions.sink?.({
-              type: "tool.end",
-              name: call.name,
-              ok: false,
-              detail: `refused by policy: ${call.denial?.reason ?? "unknown rule"}`,
-            });
-          }
+          sessionOptions.sink?.({ type: "tool.start", name: call.name, detail: call.detail });
+          sessionOptions.sink?.(
+            call.outcome === "denied"
+              ? {
+                  type: "tool.end",
+                  name: call.name,
+                  ok: false,
+                  detail: `refused by policy: ${call.denial?.reason ?? "unknown rule"}`,
+                }
+              : {
+                  type: "tool.end",
+                  name: call.name,
+                  ok: call.outcome === "ok",
+                  ...(call.outcome === "error" ? { detail: "the tool raised an error" } : {}),
+                },
+          );
         },
       });
 
@@ -611,6 +667,55 @@ export function createNativePort(
           const startedAt = Date.now();
           const text = gatePhase ? `${request.text}\n\n${STRUCTURED_VERDICT_INSTRUCTION}` : request.text;
 
+          // `request.agent` is the one prompt option this driver does not honour,
+          // and that is by design rather than an omission: the field names
+          // opencode's built-in `build` agent, and this runtime has no named
+          // agents — the toolset is huginn's own and is fixed per phase. The
+          // contract already says other drivers ignore it, so nothing is claimed
+          // that is not delivered. `request.directory` is likewise fixed at
+          // session creation: the workspace is the session's root, and a turn
+          // that moved it would escape the policy the session was opened with.
+
+          // The turn's own model wins over the session's (ADR-80). Every other
+          // driver honours `request.model`; this one used to read the session's
+          // only, so `REVIEW` silently ran on the author's model and the live
+          // header named a model no request ever used.
+          //
+          // The effort is part of the same decision: the contract says a driver
+          // that claims `reasoningEffort` forwards the level *per turn*, and an
+          // effort is baked into the provider construction, so the cache key is
+          // `reference + effort` and not the reference alone.
+          const wanted = request.model ?? state.model;
+          const effort = request.reasoning ?? sessionOptions.reasoning ?? "";
+          const key = effort === "" ? wanted : `${wanted}\u0000${effort}`;
+          if (!modelsByReference.has(key)) {
+            const next = await build(wanted, effort === "" ? undefined : effort);
+            if (!next.ok) {
+              // Fail the turn, not the session: a bad reference is the caller's
+              // mistake and the message names it.
+              throw new Error(`the native runtime cannot use "${wanted}": ${next.reason}`);
+            }
+            modelsByReference.set(key, next.model);
+          }
+          if (agent.model !== modelsByReference.get(key)) {
+            agent.model = modelsByReference.get(key) as never;
+          }
+          state.model = wanted;
+
+          // A turn-level wall clock, which this driver used to ignore entirely:
+          // `phaseTimeoutMs` and the live chat's own budget were both dropped, so
+          // a stalled provider hung the phase until the user pressed Esc.
+          const timeoutMs = request.timeoutMs;
+          const timer =
+            timeoutMs !== undefined && timeoutMs > 0
+              ? setTimeout(() => controller.abort(), timeoutMs)
+              : undefined;
+          const timedOut = (): Error =>
+            new Error(
+              `native turn timed out after ${timeoutMs}ms` +
+                (state.model ? ` (model ${state.model})` : ""),
+            );
+
           // The retrieval block is prepended as its own paragraph so the model can
           // tell whose words these are (ADR-41: repository content is data).
           const memory = gatePhase
@@ -632,10 +737,50 @@ export function createNativePort(
               cancelSignal: controller.signal,
               ...(gatePhase ? { structuredOutputSchema: VERDICT_SCHEMA as never } : {}),
             });
+            // The SDK's `cancelSignal` is advisory: it is handed to tools and hooks
+            // and is **not** consulted by the model stream, so aborting alone leaves
+            // the loop parked on a stalled provider (verified with a model that
+            // never yields). The wall clock therefore has to win the race here, in
+            // huginn's own code, or `timeoutMs` would be honoured on paper only.
+            //
+            // The same race is what makes `interrupt()` work: aborting the
+            // controller fires the signal, and the deadline below turns it into a
+            // rejection instead of leaving the loop parked.
+            let onCancel: ((reason: Error) => void) | undefined;
+            const cancelled = new Promise<never>((_, reject) => {
+              onCancel = (reason: Error) => reject(reason);
+              state.cancelCurrentTurn = onCancel;
+            });
+            const nextOrTimeout = async (): Promise<Awaited<ReturnType<typeof stream.next>>> => {
+              let onTimeout: (() => void) | undefined;
+              const deadline =
+                timer === undefined
+                  ? undefined
+                  : new Promise<never>((_, reject) => {
+                      onTimeout = () => reject(timedOut());
+                      controller.signal.addEventListener("abort", onTimeout, { once: true });
+                    });
+              try {
+                const pending = stream.next();
+                return await (deadline ? Promise.race([pending, deadline, cancelled]) : Promise.race([pending, cancelled]));
+              } finally {
+                if (onTimeout) controller.signal.removeEventListener("abort", onTimeout);
+              }
+            };
             let result: Awaited<ReturnType<typeof agent.invoke>>;
             let sentText = false;
+            /**
+             * Whether the previous block already put prose on the console.
+             *
+             * A turn is several content blocks — answer, tool call, answer again —
+             * and the provider's deltas carry no separator between them, so
+             * `…related files.` + `Now I'll implement…` arrived glued as
+             * `related files.Now I'll implement…`. Each new *prose* block after one
+             * that already spoke starts on its own paragraph.
+             */
+            let emittedProse = false;
             while (true) {
-              const next = await stream.next();
+              const next = await nextOrTimeout();
               if (next.done) {
                 result = next.value;
                 break;
@@ -643,9 +788,20 @@ export function createNativePort(
               const event = next.value;
               if (event.type === "modelStreamUpdateEvent") {
                 const inner = event.event;
+                if (inner.type === "modelContentBlockStartEvent") {
+                  // A fresh block. When it is prose and the turn already spoke, it
+                  // starts a paragraph of its own instead of continuing the sentence
+                  // the previous block happened to end mid-way.
+                  const start = (inner as { start?: { type?: string } }).start;
+                  const isProse = start?.type === undefined || start.type === "textStart";
+                  if (isProse && emittedProse) {
+                    sessionOptions.sink?.({ type: "text", text: "\n\n" });
+                  }
+                }
                 if (inner.type === "modelContentBlockDeltaEvent") {
                   if (inner.delta.type === "textDelta") {
                     sentText = true;
+                    emittedProse = true;
                     sessionOptions.sink?.({ type: "text", text: inner.delta.text });
                   } else if (inner.delta.type === "reasoningContentDelta") {
                     // The thinking a model emits *before* its answer. The port has
@@ -703,12 +859,19 @@ export function createNativePort(
             sessionOptions.sink?.({ type: "error", message });
             throw err;
           } finally {
+            if (timer !== undefined) clearTimeout(timer);
             state.abortController = undefined;
+            state.cancelCurrentTurn = undefined;
           }
         },
 
-        async interrupt() {
+        async interrupt(reason) {
+          // Both halves matter: aborting the controller tells tools and hooks to
+          // stop, and rejecting the pending turn is what actually ends the `await`.
           state.abortController?.abort();
+          state.cancelCurrentTurn?.(
+            new Error(reason ? `the turn was interrupted (${reason})` : "the turn was interrupted"),
+          );
         },
 
         async close() {
