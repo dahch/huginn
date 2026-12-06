@@ -7,7 +7,7 @@ import type { PhaseResult, DecisionRequest, DecisionChoice, Verdict } from "../e
 import { formatDurationSec, formatDurationTerse, formatUsage, verdictIcon, verdictToken } from "../format";
 import { MarkdownBlock, markdownBlockRows, renderSegments, type MdSegment } from "./markdown";
 import { useTerminalSize } from "./useTerminalSize";
-import type { PromotionRecord } from "../state/schema";
+import type { HistoryEntry, PromotionRecord } from "../state/schema";
 import { phasesForProfile, type ProfileName } from "../engine/profiles";
 import { sanitizeTerminalText } from "../util/text";
 import { THEME, mcpStatusToken } from "./theme.js";
@@ -143,6 +143,50 @@ export function renderProgressBar(percent: number, width = 16): string {
   return `[${"█".repeat(filled)}${"░".repeat(empty)}] ${Math.round(pct * 100)}%`;
 }
 
+/**
+ * The phase map a resumed run starts with.
+ *
+ * `history` is what the previous run persisted: one entry per finished phase, with
+ * its verdict. The dashboard used to ignore it and open with an empty map, so a
+ * run resumed at `REVIEW` painted `EXECUTE`, `VERIFY`, `TEST_MODULE` and the rest
+ * as never-run and its progress bar read 0% on an iteration that was mostly done.
+ *
+ * Only entries of the iteration the run resumes into count: the bar is per
+ * iteration (`runProgressFraction`), so phases from earlier ones would claim work
+ * this iteration has not done. A later entry wins for the same phase — that is the
+ * retry that finally passed.
+ */
+export function seedPhases(
+  history: readonly HistoryEntry[] | undefined,
+  iteration: number,
+): UiState["phases"] {
+  const phases: UiState["phases"] = {};
+  // A state file written before `history` existed, or a test double that omits it,
+  // is "nothing recorded yet" — never a crash on the first frame.
+  if (!Array.isArray(history)) return phases;
+  for (const entry of history) {
+    if (entry.iteration !== iteration) continue;
+    if (entry.verdict === undefined) continue;
+    phases[entry.phase] = {
+      verdict: entry.verdict,
+      attempt: entry.attempt,
+      // The recorded duration, when both stamps are usable: a resumed run cannot
+      // re-derive it, and showing the phase as instantly fast would be a lie.
+      ...(durationOf(entry) !== undefined ? { durationMs: durationOf(entry) } : {}),
+    };
+  }
+  return phases;
+}
+
+/** How long a recorded phase took, when both timestamps parse. */
+function durationOf(entry: HistoryEntry): number | undefined {
+  const start = Date.parse(entry.startedAt);
+  const end = Date.parse(entry.finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return end - start;
+}
+
+
 export function Dashboard({
   engine,
   cfg,
@@ -211,7 +255,12 @@ export function Dashboard({
       phaseStartedAt: Date.now(),
       runStartedAt: Date.now(),
       paused: false,
-      phases: {},
+      // A resumed run already has a history, and the dashboard used to start from
+      // an empty phase map: the steps that finished *before* the resume stayed
+      // unmarked and the header's bar showed 0% on a half-done iteration. Seed
+      // from what the state already recorded so the screen tells the truth from
+      // the first frame.
+      phases: seedPhases(st.history, st.currentIteration),
       streamTotalChars: 0,
       logs: initialLogs,
       verbose: false,

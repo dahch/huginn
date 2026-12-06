@@ -854,6 +854,39 @@ describe("run dashboard controls", () => {
     expect(output).not.toContain("n/a");
     expect(output).not.toContain("unrecorded");
   });
+
+  it("marks the phases a resumed run already finished, and the bar reports them", async () => {
+    // Resuming used to open with an empty phase map, so every step that finished
+    // *before* the resume stayed unmarked and the header bar read 0% on a
+    // half-done iteration. The history is what the previous run persisted.
+    const at = new Date("2026-12-06T21:00:00Z").toISOString();
+    const done = ["EXECUTE", "VERIFY", "TEST_MODULE"];
+    const engine = createEngine({
+      getState: () => ({
+        currentIteration: 1,
+        currentPhase: "VALIDATE_STEP",
+        history: done.map((phase) => ({
+          iteration: 1,
+          phase,
+          attempt: 1,
+          verdict: "pass" as const,
+          model: "a/b",
+          sessionId: "s",
+          messageId: "m",
+          summary: "done",
+          startedAt: at,
+          finishedAt: at,
+        })),
+      }),
+    });
+    const harness = await mountRun(engine);
+    await tick(80);
+    harness.unmount();
+
+    const output = harness.output();
+    for (const phase of done) expect(output).toContain(phase);
+    expect(output).not.toContain("0%");
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {
