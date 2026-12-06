@@ -4,6 +4,43 @@
 
 ### Added
 
+- **Three roles, and the pipeline is what the profile says (ADR-80).** `thinker`, `executor` and a new
+  **`judge`** replace the two-string model pair. `REVIEW` and `SECURE_CHECK` now run on the judge — the
+  author and the reviewer are no longer the same model — and a non-pass audit produces a **structured
+  correction plan** (action, files, verification per item) that the `FIX_*` prompt carries, so the
+  executor applies decisions instead of re-interpreting prose; the architect diagnosis is skipped for a
+  judge-owned gate, and a failed correction goes back with the previous attempt's persisted report. The
+  judge turn reads the **worktree diff, the changed files and the committed range** itself, and is told
+  that where the report and the diff disagree, the diff is the evidence. Unset, the judge follows the
+  executor, so nothing changes for a repository that configures no roles.
+- **A role is (agent, model, effort), not just a model.** `agents: { "judge": "claude" }` picks the
+  runtime per role (CLI `--judge-agent`, `config set --judge-agent`); the engine builds a port per role
+  lazily and releases it with the run, so three roles on three runtimes is real. `reasoning` carries the
+  thinking level per role, offered only where the catalog reports levels — the native runtime gained the
+  capability (it now forwards the provider's own field and emits the `reasoning` stream event the port
+  always had), and codex forwards its `modelReasoningEffort`.
+- **The thinker orchestrates, and may only narrow the graph.** Adjacent read-only stages can run
+  concurrently (SECURE_CHECK + REVIEW in the same worktree, drained as a whole so no gate is skipped),
+  and the thinker answers one constrained question: which of the *declared* concurrent stages should
+  overlap. `applyOrchestration` can only remove entries — a stage it declines is unwrapped into its own
+  steps — so no answer adds, drops, reorders or skips a gate. An answer that never names the field falls
+  back to the profile's policy instead of silently disabling concurrency, and the turn is skipped when
+  fewer than two legal choices exist (`--orchestrate` asks anyway). The resume cursor grew `phases[]`, so
+  a run killed mid-stage replays the stage instead of half of it.
+- **A provider wizard for the native runtime.** `/provider` in the console and `huginn config provider`
+  walk id, base URL, format, auth, models, discovery and context window; each answer is validated where
+  it is typed, and the last step runs `providerConfigProblems` — the validator the runtime applies at
+  start-up — before writing the same entry a hand edit would.
+- **The question protocol now covers the stream.** A streaming runtime routes its deltas through a
+  redactor that holds back anything that could still become a `<<<HUGINN_QUESTION>>>` marker (including a
+  marker split across deltas), drops a complete block and releases a held tail at end of turn, so the
+  block no longer scrolls through the live stream while its modal opens. The backend's question channel
+  also asks one modal per question instead of answering every question with its first option.
+- **`--judge`, `--reasoning <role>=<level>`, `--orchestrate`/`--no-orchestrate`, `--thinker-agent`,
+  `--executor-agent`, `--judge-agent`**, `config set --judge/--*-agent`, a `roles` line in
+  `config show`, the judge in `stats`, and a `huginn doctor` check for the role table.
+
+
 - **A runtime that owns its loop, for the three things a hosted agent cannot give you.** `--agent native`
   (ADR-77) executes the phase on huginn's own in-process loop over `@strands-agents/sdk` 1.28.0, behind the
   `RuntimePort` the six guest drivers already implement, with the pipeline untouched. What that buys:

@@ -2736,3 +2736,76 @@ avoids. They are ordered by how central the decision is to the design.
   - *Neutral*: an inlined `apiKey` is supported because a throwaway local gateway should not need
     an export line, but `apiKeyEnv` and the key file remain the recommended shapes and the docs say
     so.
+
+## ADR-80: The cycle has three roles, and the pipeline is what the profile says
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**:
+  Two strings (`thinker`, `executor`) described a pipeline in which almost nothing ran on the
+  thinker: every phase — `SPEC_AUDIT`, `EXECUTE`, `TEST_MODULE`, `SECURE_CHECK`, `REVIEW`,
+  `DOC_SYNC` and every `FIX_*` — asked the *executor*. The reviewer and the author were the same
+  model, so a review could only ever agree with the change it was reviewing, and the one phase
+  whose job is to disagree had no model of its own. The pipeline itself was a static array walked
+  one step at a time, even where two steps were pure reads of the same increment. And "choose a
+  model" meant a `provider/model` string: the runtime was a property of the run, never of a role.
+- **Decision**:
+  1. **Three roles, not two.** `thinker`, `executor` and `judge` are first-class. `judge` defaults
+     to the executor when unset, so a repository that configures nothing keeps the pre-ADR
+     behaviour (one runtime, `REVIEW` on the executor) rather than silently acquiring a second
+     billed model. `REVIEW` and `SECURE_CHECK` declare `role: "judge"` and run on it; every
+     writing phase stays on the executor.
+  2. **The judge decides; the executor applies.** A non-pass audit produces a structured
+     `correctionPlan` — one entry per correction with its action, files and proof — and that plan
+     is what the `FIX_*` prompt carries. The architect diagnosis is *skipped* for a judge-owned
+     gate: paying the thinker to re-diagnose a decision the judge just made is how a fix round
+     becomes a rewrite. The gate still decides the verdict; the plan never overrides it.
+  3. **The judge reads the work.** The judge turn collects the worktree diff, the changed files and
+     the committed part of the increment from the repository itself, bounded and labelled
+     untrusted, and is told that where the report and the diff disagree, the diff is the evidence.
+     A review of a review is not a review.
+  4. **A role is (agent, model, effort).** `agents: { judge: "claude" }` picks the runtime per
+     role, with the same precedence as the models; unset means the run's own runtime, and the
+     engine builds a port per role lazily and releases it with the run. `reasoning` carries the
+     thinking effort per role, offered only where the catalog reports levels.
+  5. **The profile owns the order; the orchestrator owns only adjacency.** `planStages` groups a
+     run of adjacent read-only steps into one stage. The thinker then answers a *constrained*
+     question — which of the declared-concurrent stages should actually overlap — and
+     `applyOrchestration` can only narrow that set: an index outside the list, a serial stage or a
+     duplicate is dropped, and a stage the orchestrator declines is *unwrapped* into its own steps.
+     No answer can add, remove, reorder or skip a gate.
+  6. **An unanswered orchestration is not a decision.** A reply that never names
+     `parallelStages` falls back to the profile's own policy instead of disabling concurrency for
+     the whole run, and the turn is skipped entirely when the graph leaves fewer than two legal
+     choices (unless `--orchestrate` asks anyway).
+  7. **The provider wizard validates against the loader.** Adding an endpoint to the native runtime
+     is an interactive form (`/provider`, `huginn config provider`) whose last step runs
+     `providerConfigProblems` — the validator the runtime itself applies at start-up — so the
+     wizard cannot drift from what the loader accepts.
+  8. **The question protocol applies to the stream, not only to the reply.** A streaming runtime
+     now routes its deltas through a redactor that holds back anything that could still become a
+     marker, drops a complete block, and releases a held tail at the end of the turn. And the
+     backend's own question channel asks one modal per question instead of answering every
+     question with its first option.
+- **Alternatives rejected**:
+  - *A third model string, no agent* — the requirement is the pair: "review this with a different
+    agent" is exactly what a repository with a local judge model wants, and a model string cannot
+    express it.
+  - *The orchestrator proposes a whole pipeline* — an LLM asked for "a plan" edits the pipeline:
+    it reorders gates, drops a step, or invents one. Asking it which of N legal switches to flip
+    is a question it can answer without touching the graph.
+  - *Parallelize anything that looks independent* — the only honest marker is the `readOnly` flag
+    whose violation is enforced at runtime; anything else is a guess about which two phases will
+    not race on one worktree.
+  - *Let the judge diagnose again on a retry* — the judge already produced the plan; the retry
+    carries the previous attempt's persisted report, so the second round sees what was done.
+- **Consequences**:
+  - *Positive*: the reviewer is a different model from the author by construction; a fix follows
+    decisions instead of prose; the two audits overlap when the graph allows it, with a guarantee
+    that no gate moved; and a project can put its judge on the runtime that has the best review
+    model without moving everything else.
+  - *Negative*: three roles can mean three runtimes alive at once (each with its daemon), which is
+    why ports are per-role, lazily built and disposed with the run; and a `REVIEW` on a different
+    agent than the other phases means its tool ledger and model id differ from the rest of the
+    receipt, which the receipt already records per phase.
+  - *Neutral*: the reasoning level is only offered where the catalog reports it, so a model that
+    exposes no effort control simply has none — huginn does not guess a provider field name.
