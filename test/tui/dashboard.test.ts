@@ -820,6 +820,40 @@ describe("run dashboard controls", () => {
     expect(nextStreamMaximized(false)).toBe(true);
   });
 
+  it("shows the verdict of the report on screen, not n/a", async () => {
+    // The regression: `phaseEnd` fires inside `runOnce`, BEFORE the gate decides,
+    // so the report it carries has no verdict yet. The dashboard stored that
+    // snapshot, and `verdict` (one event later) only updated the phase list — so
+    // the pill said `verdict: n/a` while the list beside it showed the real one.
+    const harness = await mountRun(createEngine());
+    const at = new Date().toISOString();
+    events.emit("phaseEnd", {
+      result: {
+        iteration: 1,
+        phase: "SECURE_CHECK",
+        attempt: 1,
+        model: "a/b",
+        sessionId: "s",
+        messageId: "m",
+        summary: "audited",
+        raw: "### Audit status: 🟢 PASS",
+        startedAt: at,
+        finishedAt: at,
+      },
+    });
+    await tick(60);
+    // The engine decides afterwards and says so on its own event.
+    events.emit("verdict", { iteration: 1, phase: "SECURE_CHECK", verdict: "pass", attempt: 1 });
+    await tick(120);
+    harness.unmount();
+
+    const output = harness.output();
+    expect(output).toContain("Last result:");
+    expect(output).toContain("SECURE_CHECK");
+    expect(output).toContain("pass");
+    expect(output).not.toContain("n/a");
+    expect(output).not.toContain("unrecorded");
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {
@@ -1030,4 +1064,5 @@ describe("run dashboard output panel: transcript mode and scrolling", () => {
     expect(output).not.toContain("report-line-39");
     expect(output).toContain("report-line-19");
   });
+
 });

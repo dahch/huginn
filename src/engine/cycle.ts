@@ -2945,6 +2945,13 @@ export class CycleEngine {
       sessionId: "",
       messageId: res.messageId,
       summary: sanitizeTerminalText(`${prefix}${res.text}`).slice(0, SUMMARY_MAX_LENGTH),
+      // A fix or diagnosis turn *ran*, and the history is what the console reads to
+      // label the last result. Leaving this undefined made a diagnosis the most
+      // recent entry with no verdict at all, so the panel said `verdict: n/a` — the
+      // one thing a reader takes as "the run does not know what happened". A turn
+      // that is bookkeeping over a gate the gate already judged is a `pass`: it
+      // completed, and it never overrides the gate's own verdict.
+      verdict: "pass",
       ...(opts.reportPath ? { reportPath: opts.reportPath } : {}),
       startedAt: now,
       finishedAt: now,

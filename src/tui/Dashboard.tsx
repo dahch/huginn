@@ -417,6 +417,13 @@ export function Dashboard({
               durationMs: e.durationMs,
             },
           },
+          // `phaseEnd` fires inside `runOnce`, before the gate has decided, so the
+          // report it carried had no verdict yet — the panel said `verdict: n/a`
+          // while the phase list beside it showed the real one. The verdict arrives
+          // here, one event later; stamp it onto the report already on screen.
+          ...(s.lastReport?.phase === e.phase
+            ? { lastReport: { ...s.lastReport, verdict: e.verdict } }
+            : {}),
         }));
       }),
       events.on("decision", (req) => setUi((s) => ({ ...s, decision: req }))),
@@ -1263,13 +1270,17 @@ export function LogsCard({
 
 function ReportPill({ report }: { report: PhaseResult }) {
   const v = report.verdict;
-  const color = v ? THEME[verdictToken(v)] : THEME.danger;
-  const mark = v ? verdictIcon(v) : STATUS_GLYPHS.blocked;
+  // A turn with no verdict is not a failure and must not be painted as one: it is
+  // a turn that recorded nothing (an old state file, or a bookkeeping entry written
+  // before the engine always named one). Say "unrecorded" instead of the `n/a` that
+  // reads as a broken run.
+  const color = v ? THEME[verdictToken(v)] : THEME.muted;
+  const mark = v ? verdictIcon(v) : STATUS_GLYPHS.pending;
   return (
     <Box marginTop={0} paddingX={1}>
       <Text color={THEME.muted}>Last result: </Text>
       <Text color={color}>
-        {mark} <Text bold>{report.phase}</Text> · verdict: <Text bold>{report.verdict ?? "n/a"}</Text> · model: {report.model}
+        {mark} <Text bold>{report.phase}</Text> · verdict: <Text bold>{v ?? "unrecorded"}</Text> · model: {report.model}
       </Text>
     </Box>
   );
