@@ -1,18 +1,21 @@
 import React from "react";
 import { render } from "ink";
-import type { AgentTarget } from "../agents/integrator.js";
+import type { RuntimeSelection } from "../agents/integrator.js";
+import type { PartialRuntimeChoice, RuntimeChoice } from "../engine/agent/selection.js";
 import { AgentPickerModal, type AgentScope } from "./AgentPickerModal.js";
 
-/** The detected rows the picker renders: id, availability and the resolved path. */
-export interface AgentDetectionRow {
-  id: AgentTarget;
-  available: boolean;
-  path?: string;
-}
+/**
+ * The detected rows the picker renders.
+ *
+ * Kept as an alias of {@link RuntimeChoice} so a host that already probed the
+ * machine passes exactly what the picker consumes — including `native`, which has
+ * no binary to detect.
+ */
+export type AgentDetectionRow = PartialRuntimeChoice | RuntimeChoice;
 
 /** What the picker resolved, or `undefined` when the user pressed Esc. */
 export interface PickedAgent {
-  id: AgentTarget;
+  id: RuntimeSelection;
   scope: AgentScope;
 }
 
@@ -23,7 +26,7 @@ export interface PickAgentOptions {
    * Availability probe. Callers that already scanned PATH pass the result so the
    * wizard does not probe the machine twice.
    */
-  detect?: () => Promise<AgentDetectionRow[]>;
+  detect?: () => Promise<Array<PartialRuntimeChoice>>;
   /** Scopes the host can persist; defaults to the picker's own default (all). */
   scopes?: readonly AgentScope[];
   /** Rows the list window may use before it scrolls. */

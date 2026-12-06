@@ -288,6 +288,14 @@ collects per phase into `IterationReceipt.version: 3` (`tools` block); **absent*
 start. It is **not the default**: it must win the 59-cell bank before it replaces the guests
 ([RUNTIMES.md](RUNTIMES.md), "Not measured yet").
 
+**One list of runnable things (ADR-78).** `AgentTarget` is a *provisioning* destination, so it is not
+the answer to "what can execute a cycle": that is `RuntimeSelection` (`native` plus the thirteen
+targets), and `src/engine/agent/selection.ts` is the only place that enumerates or probes it
+(`selectableRuntimes`, `isRuntimeSelection`, `runtimeLabel`, `probeSelectableRuntimes`). Every
+surface — `run`, `live`, `init`, `config set`, `/agent`, the picker, `switchRuntime` — calls it. A
+surface that validates a runtime against `AGENT_TARGETS` is a defect: that is exactly how
+`/agent native` came to answer "unknown agent target" while the engine could already run it.
+
 `src/engine/agent/port.ts` is the driver-neutral contract the cycle is moving onto: a `RuntimeId`
 (defined in `src/agents/integrator.ts` next to the provisioning targets), a `RuntimeCapabilities`
 record, `isAvailable()`, `listModels()`, `resolveModel()` and `createSession()` →
@@ -791,25 +799,20 @@ driver uses pi's `DefaultResourceLoader`, so pi's MCP servers, skills (`~/.agent
 `.pi/skills`, `~/.pi/agent/skills`) and `AGENTS.md` are available to the phase prompt, and every
 subprocess CLI loads its own resources the same way it does outside huginn.
 
-<!-- CODEGRAPH_START -->
-## CodeGraph
-
-In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
-
-- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
-- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
-
-If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
-<!-- CODEGRAPH_END -->
-
 <!-- muninn:rules:start -->
 ## Muninn project memory
 
-- Call `muninn_bootstrap` once at the start of a session to load the project brief.
-- Before designing a change, use `muninn_search` and `muninn_inspect_symbol` to check prior decisions and the relevant code.
+- Call `muninn_bootstrap` once at the start of a session to load the project brief. It includes
+  the active decisions and where the last session stopped.
+- Before designing a change, use `muninn_search`, `muninn_explore` and `muninn_graph` instead of
+  reading the repository. `muninn_explore` returns the relevant source, callers and callees.
 - When a session settles something the project should remember — a convention, a tradeoff, a
   discovered constraint, or a bug that took real work — record it with `muninn_save` before you
   finish. Use a `topicKey` for anything a later decision could replace, so the newer one supersedes
   it instead of contradicting it.
+- Before finishing, call `muninn_handoff` with the goal, the current state, the next steps and any
+  open questions. This is required: it is what lets a new session in another agent start without
+  re-reading the project.
+- If the code index is empty or stale, call `muninn_project` with action `index`.
 - Before completing code, use `muninn_verify_contract` to verify the execution contract.
 <!-- muninn:rules:end -->

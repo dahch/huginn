@@ -72,6 +72,23 @@ contained) and the receipt carries no tool ledger.
 | `opencode`, `pi`, `claude`, `codex`, `qwen`, `kimi` | the SDK-backed drivers; see the table above |
 | `generic` | deprecated CLI bridge for the seven CLI-only provisioning targets |
 
+## Selecting the native runtime
+
+`native` is selectable **everywhere** a runtime can be (ADR-78): `--agent native` on `run`, `live`,
+`init` and `config set`; `/agent native` in the console; and the live picker, which lists it first.
+A machine with credentials but no agent CLI can use huginn on that alone — which is the practical
+difference between "a runtime exists" and "a runtime is supported".
+
+```sh
+huginn config set --agent native          # persist it for the project
+huginn live --agent native                # or for one session
+/agent native                             # or switch inside the running console
+```
+
+What `huginn setup` does **not** do for it: write an MCP entry. The native runtime reads Muninn
+through an in-process hook, so there is no config file to provision and none for `homeGuard` to
+watch.
+
 ## Using the native runtime
 
 ```sh

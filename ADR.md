@@ -2601,3 +2601,70 @@ avoids. They are ordered by how central the decision is to the design.
   - *Neutral*: `native` is a runtime without a provisioning row. It is not in `AGENT_TARGETS`,
     `huginn setup` writes nothing for it, and `RuntimeSelection` (thirteen provisioning targets
     plus `native`) is the union a user may name in `--agent` or persist in `agent`.
+
+## ADR-78: A runtime is selectable everywhere, and "provisionable" is not "runnable"
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: ADR-77 added `native` as a runtime and taught the **engine** to run it, but not
+  the surfaces around the engine. Every one of them asked `isAgentTarget(...)` — a predicate over
+  the thirteen **provisioning** destinations, the places `huginn setup` writes an MCP entry — so
+  the runtime huginn owns was invisible or refused in six places at once: `/agent native` in the
+  live console answered "Unknown agent target"; the live picker built its rows from
+  `AGENT_TARGETS`, so a machine with credentials and no agent CLI showed an empty modal; the
+  wizard's `--agent native` was rejected and its choice list omitted it; `switchRuntime` cast an
+  arbitrary string to `AgentTarget` and would have produced a port with no identity, because
+  `runtimeIdForTarget("native")` is `undefined`; live mode never passed a model to
+  `createSession`, which no guest noticed because each keeps its own model in its own config; and
+  `huginn config set --agent native` validated against the target list. The bug was not one
+  missing `if`: it was that the codebase had no name for "something that can execute a cycle".
+- **Decision**: introduce the missing layer, and route every surface through it.
+  1. **`src/engine/agent/selection.ts` is the one list.** `selectableRuntimes()` is
+     `[native, ...AGENT_TARGETS]`; `isRuntimeSelection()` is the predicate the CLI, the console,
+     the wizard and the engine call; `runtimeLabel()` is the one label lookup. A surface that
+     enumerates or validates a runtime and does not use this module is now a defect by
+     construction, not a judgement call.
+  2. **Availability is probed, not assumed.** `probeSelectableRuntimes()` answers a row per
+     selectable runtime: the PATH scan for targets, `probeNativeAvailability()` for `native` —
+     which is available when the SDK loads **and** a provider has credentials, because there is no
+     binary to find. A probe that throws yields an unavailable row **with its reason**; dropping a
+     broken runtime is how "it doesn't support that" becomes a bug report.
+  3. **The picker shows what the machine has, in probe order.** Rows come from the probe, `native`
+     first, and the old fallback survives: when nothing is available, every selectable runtime is
+     listed as unavailable, because an empty modal explains nothing. `native` is reachable with
+     `j`/`k` like any other row.
+  4. **A pre-ADR-77 probe answer is still accepted.** `normalizeChoices()` fills the label, the
+     detail and the kind from a bare `{ id, available, path }`, so an embedder — and every test
+     written before this layer existed — keeps working. The seam had no reason to break.
+  5. **`switchRuntime` validates instead of casting.** An unknown id fails with a sentence naming
+     the selectable runtimes; the active runtime is untouched. The legacy bridge passes `native`
+     through instead of mapping it through the target table, and `InitReport.agent`,
+     `init`'s scan, `pickAgent`, `AgentPickerModal` and the wizard's `--agent` all carry
+     `RuntimeSelection`.
+  6. **Live sessions name their model.** `sessionOptions()` now sends the executor, because a
+     runtime that owns its loop cannot inherit one from a CLI's config. Guest drivers ignore the
+     field; `native` required it, and the omission only surfaced when live tried to start on
+     `native`.
+  7. **`huginn setup` still means provisioning.** Its help now says so out loud: `native` reads
+     Muninn through an in-process hook, so `setup` writes nothing for it and `homeGuard` watches no
+     path for it — it has no MCP file to guard, and inventing one would report phantom changes.
+- **Alternatives rejected**:
+  - *Add `native` to `AGENT_TARGETS`* — it has no binary, no MCP paths and no rules file, so every
+    provisioning row would be a lie, `huginn setup` would try to write three files that do not
+    exist, and `detectAvailableAgents` would scan PATH for a binary nobody can install.
+  - *Keep `isAgentTarget` and special-case `native` at each call site* — that is what produced the
+    bug: six sites, six chances to forget, and no place where the rule is stated once.
+  - *Show every runtime in the picker regardless of availability* — it made the user scroll past
+    binaries that are not installed, which the previous picker had already been fixed to stop
+    doing.
+- **Consequences**:
+  - *Positive*: `--agent native` works from `run`, `live`, `init`, `config set`, `/agent` and the
+    picker; a machine with no agent CLI can still use huginn; `switchRuntime` cannot produce a port
+    without a driver; and "what can execute" has one definition instead of thirteen comparisons.
+  - *Negative*: the picker now lists a runtime that costs money per token next to runtimes that may
+    ride a flat subscription, so the label says "Native (huginn owns the loop)" rather than hiding
+    the difference; and `RuntimeSelection` is a second union a new caller must learn, which is the
+    price of not overloading `AgentTarget` any further.
+  - *Neutral*: `generic` remains a bridge and is still not selectable by name; `native` remains a
+    runtime without a provisioning row, and `huginn setup` continues to enumerate exactly thirteen
+    targets.

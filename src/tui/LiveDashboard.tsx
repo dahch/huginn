@@ -8,8 +8,8 @@ import {
   type TranscriptTurn,
 } from "../engine/liveMode";
 import { saveUserConfig, saveGlobalUserConfig, getProjectConfigPath, getUserConfigPath, type RunConfig } from "../config";
-import { AGENT_TARGETS } from "../agents/integrator";
-import { isAgentTarget } from "../engine/agent/registry";
+import type { RuntimeSelection } from "../agents/integrator";
+import { isRuntimeSelection, runtimeLabel, selectableRuntimes } from "../engine/agent/selection";
 import { events, type LiveStage } from "../engine/engineEvents";
 import { ravenBlink, ravenMood, type RavenMood } from "../brand.js";
 import { formatUsage } from "../format";
@@ -1270,7 +1270,7 @@ function RefineView({
    * whichever binary PATH detection happens to rank first.
    */
   const switchAgent = async (
-    id: string,
+    id: RuntimeSelection,
     scope: AgentScope = "session",
   ): Promise<boolean> => {
     if (id === live.runtime.id) {
@@ -1549,12 +1549,15 @@ function RefineView({
           setShowAgentPicker(true);
           return;
         }
-        if (isAgentTarget(args)) {
+        // `native` is a runtime without a provisioning row (ADR-77): validating
+        // against the provisioning targets is exactly what made `/agent native`
+        // answer "unknown agent target".
+        if (isRuntimeSelection(args)) {
           await switchAgent(args);
         } else {
           emitSystem(
             warnFeedback(
-              `Unknown agent target "${sanitizeTerminalText(args)}" — available: ${AGENT_TARGETS.join(", ")}`,
+              `Unknown runtime "${sanitizeTerminalText(args)}" — available: ${selectableRuntimes().join(", ")}`,
             ),
           );
         }

@@ -1,4 +1,4 @@
-import { runtimeIdForTarget } from "../../agents/integrator.js";
+import { NATIVE_RUNTIME_ID, runtimeIdForTarget } from "../../agents/integrator.js";
 import type { IAgentRuntime, IAgentSession, McpStatusReport, PromptResult } from "./types.js";
 import type {
   EventSink,
@@ -60,8 +60,16 @@ export function toRuntimePort(runtime: IAgentRuntime): RuntimePort {
   const capabilities = legacyCapabilities(runtime);
   return {
     // The legacy adapter still carries the provisioning-target id; the port
-    // speaks the five-valued runtime id (M4b).
-    id: runtimeIdForTarget(runtime.id),
+    // speaks the runtime id (M4b). `native` is not a provisioning target, so it
+    // passes through as itself rather than through the target table, which would
+    // yield `undefined` and leave a port with no identity (ADR-77).
+    // A legacy `IAgentRuntime.id` is a `ProvisioningTarget`, which by definition
+    // never includes `native`; widening the comparison states that this is a
+    // defensive pass-through, not a switch on an impossible type.
+    id:
+      (runtime.id as string) === NATIVE_RUNTIME_ID
+        ? NATIVE_RUNTIME_ID
+        : runtimeIdForTarget(runtime.id),
     name: runtime.name,
     capabilities,
 

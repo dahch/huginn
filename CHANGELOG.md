@@ -24,6 +24,18 @@
 - **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
   tool budget. A malformed file stops the runtime with the parse error instead of running with fewer rules
   than were written.
+- **`native` is selectable everywhere a runtime is.** ADR-77 taught the engine to run huginn's own
+  loop; the surfaces around it still validated against the thirteen **provisioning** targets, so
+  `/agent native` answered "Unknown agent target", the live picker (whose rows came from
+  `AGENT_TARGETS`) showed nothing on a machine with credentials and no agent CLI, `huginn init`
+  rejected the flag, and `switchRuntime` would have built a port with no identity because
+  `runtimeIdForTarget("native")` is `undefined`. A new `src/engine/agent/selection.ts` is the one
+  list of runnable things (`selectableRuntimes`, `isRuntimeSelection`, `runtimeLabel`) with one
+  availability probe that answers `native` from the SDK plus credentials and the targets from
+  PATH; every surface now goes through it. Two bugs found on the way: live mode never passed a
+  model to `createSession` (invisible on guests, which keep their own), and a pre-ADR-77 probe
+  answer is still accepted so an embedder does not break. `huginn config set --agent native` →
+  `huginn run` and `huginn live --continue` are verified end to end on a real model.
 - **`commandcode` joins the native providers**, because a machine already signed in to an
   OpenAI-compatible gateway should not have to export its key again: the driver reads
   `~/.pi/agent/auth.json` after the environment variables, so

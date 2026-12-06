@@ -49,8 +49,11 @@ Options:
   --list                Print the registry (targets, paths, formats) and exit
   --status              Print the provisioning matrix (installed · muninn registered) and exit
 
-Targets:
+Targets (huginn setup writes MCP config for these):
   ${AGENT_TARGETS.join(", ")}
+
+Native is a runtime, not a provisioning target: it reads Muninn through an
+in-process hook, so it is selected with the --agent flag and needs no entry here.
 
 Muninn is Huginn's shared brain: the database is project-scoped, so provisioning
 several agents points them at the *same* memory. The portable fallback at

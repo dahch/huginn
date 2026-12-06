@@ -68,6 +68,9 @@ export function watchedPaths(options: WatchOptions): WatchedPath[] {
     watched.push({ path: absolute, label });
   };
 
+  // Only provisioning targets have an MCP config to watch. The native runtime owns
+  // no such file (ADR-77) — it reads Muninn in process — so there is nothing for
+  // this tripwire to guard, and inventing a path would report phantom changes.
   for (const target of AGENT_TARGETS) {
     const label = AGENT_REGISTRY[target].label;
     let paths: string[] = [];

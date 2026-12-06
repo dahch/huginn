@@ -8,6 +8,7 @@ import { Modal, MODAL_KEY_CONTRACT } from "../../src/tui/Modal";
 import { HelpModal } from "../../src/tui/HelpModal";
 import { SkillsModal } from "../../src/tui/SkillsModal";
 import { AgentPickerModal } from "../../src/tui/AgentPickerModal";
+import { runtimeLabel, selectableRuntimes } from "../../src/engine/agent/selection";
 import { ProfilePickerModal } from "../../src/tui/ProfilePickerModal";
 import { ModelPickerModal } from "../../src/tui/ModelPickerModal";
 import { McpInspectorModal } from "../../src/tui/McpInspectorModal";
@@ -508,22 +509,52 @@ describe("modal key grammar — Enter confirms only in the selectors", () => {
 });
 
 describe("modal key grammar — k/j only where they already were", () => {
-  it("AgentPickerModal moves with j and selects the next runtime alphabetically", async () => {
+  it("AgentPickerModal moves with j to the next row in the probe's order", async () => {
     const onSelect = vi.fn();
     const view = await mount(
       React.createElement(AgentPickerModal, {
-        currentAgentId: "cursor",
+        currentAgentId: "native",
         onSelect,
         onCancel: vi.fn(),
-        detect: async () => AGENT_TARGETS.map((id) => ({ id, available: true })),
+        // The probe answers every selectable runtime, native first (ADR-77).
+        detect: async () =>
+          selectableRuntimes().map((id) => ({
+            id,
+            label: runtimeLabel(id),
+            available: true,
+            kind: id === "native" ? ("native" as const) : ("target" as const),
+          })),
       }),
     );
     await view.press("j");
     await view.press(ENTER);
     view.finish();
-    // The list is alphabetical, so the row after `cursor` is `devin`, not the
-    // next entry of the registry.
-    expect(onSelect).toHaveBeenCalledWith("devin", "project");
+    // The list follows the probe's order, so the row after `native` is the first
+    // provisioning target — not a re-sorted registry.
+    expect(onSelect).toHaveBeenCalledWith(AGENT_TARGETS[0], "project");
+  });
+
+  it("AgentPickerModal moves with j over native, so it is reachable with the keyboard", async () => {
+    const onSelect = vi.fn();
+    const view = await mount(
+      React.createElement(AgentPickerModal, {
+        currentAgentId: AGENT_TARGETS[0],
+        onSelect,
+        onCancel: vi.fn(),
+        detect: async () =>
+          selectableRuntimes().map((id) => ({
+            id,
+            label: runtimeLabel(id),
+            available: true,
+            kind: id === "native" ? ("native" as const) : ("target" as const),
+          })),
+      }),
+    );
+    // From the first target, `k` walks back to the runtime huginn owns.
+    await view.press("k");
+    await view.press(ENTER);
+    view.finish();
+    expect(onSelect).toHaveBeenCalledWith("native", "project");
   });
 
   it("AgentPickerModal moves with k back to the active target", async () => {
@@ -533,13 +564,21 @@ describe("modal key grammar — k/j only where they already were", () => {
         currentAgentId: "claude",
         onSelect,
         onCancel: vi.fn(),
-        detect: async () => AGENT_TARGETS.map((id) => ({ id, available: true })),
+        detect: async () =>
+          selectableRuntimes().map((id) => ({
+            id,
+            label: runtimeLabel(id),
+            available: true,
+            kind: id === "native" ? ("native" as const) : ("target" as const),
+          })),
       }),
     );
     await view.press("k");
     await view.press(ENTER);
     view.finish();
-    expect(onSelect).toHaveBeenCalledWith("agy", "project");
+    // The list follows the probe's order (native, then the targets in their
+    // documented order), so the row before `claude` is `cursor`.
+    expect(onSelect).toHaveBeenCalledWith("cursor", "project");
   });
 
   it("ProfilePickerModal moves with j before Enter applies it", async () => {
