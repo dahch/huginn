@@ -133,6 +133,15 @@ interface UiState {
   /** Outcome of integrating the iteration's sandbox (ADR-48); shown when it failed. */
   promotion?: PromotionRecord;
   verbose: boolean;
+  /**
+   * Verdicts recorded so far, by phase.
+   *
+   * A phase's report reaches the panel at `phaseEnd`, which fires before its gate
+   * decides, and in a concurrent stage the verdicts of several phases arrive out of
+   * order. Keeping them by phase lets the report pill show the right one whichever
+   * phase is on screen.
+   */
+  verdicts: Record<string, Verdict | undefined>;
 }
 
 /** One bar from an already computed percent, so the header never divides twice. */
@@ -264,6 +273,13 @@ export function Dashboard({
       streamTotalChars: 0,
       logs: initialLogs,
       verbose: false,
+      // The persisted history is the only record of verdicts from a previous run;
+      // the pill needs them as soon as the dashboard mounts.
+      verdicts: Object.fromEntries(
+        (Array.isArray(st.history) ? st.history : [])
+          .filter((entry) => entry.verdict !== undefined)
+          .map((entry) => [entry.phase, entry.verdict]),
+      ),
     };
   });
 
@@ -475,9 +491,13 @@ export function Dashboard({
           // report it carried had no verdict yet — the panel said `verdict: n/a`
           // while the phase list beside it showed the real one. The verdict arrives
           // here, one event later; stamp it onto the report already on screen.
-          ...(s.lastReport?.phase === e.phase
-            ? { lastReport: { ...s.lastReport, verdict: e.verdict } }
-            : {}),
+          //
+          // In a concurrent stage the two streams INTERLEAVE: several phases reach
+          // `phaseEnd` before any verdict arrives, so the report on screen is often a
+          // different phase's. Stamping only when the phase matches left the visible
+          // report permanently `unrecorded`; the verdict is kept per phase instead,
+          // and the pill resolves whichever report it is showing against that map.
+          verdicts: { ...s.verdicts, [e.phase]: e.verdict },
         }));
       }),
       events.on("decision", (req) => setUi((s) => ({ ...s, decision: req }))),
@@ -848,7 +868,9 @@ export function Dashboard({
         />
       ) : null}
 
-      {ui.lastReport && !ui.decision && <ReportPill report={ui.lastReport} />}
+      {ui.lastReport && !ui.decision && (
+        <ReportPill report={ui.lastReport} verdicts={ui.verdicts} />
+      )}
 
       <FooterBar
         paused={ui.paused}
@@ -1323,8 +1345,15 @@ export function LogsCard({
   );
 }
 
-function ReportPill({ report }: { report: PhaseResult }) {
-  const v = report.verdict;
+function ReportPill({
+  report,
+  verdicts,
+}: {
+  report: PhaseResult;
+  /** Verdicts recorded so far, by phase — the report's own may not have arrived yet. */
+  verdicts: Record<string, Verdict | undefined>;
+}) {
+  const v = report.verdict ?? verdicts[report.phase];
   // A turn with no verdict is not a failure and must not be painted as one: it is
   // a turn that recorded nothing (an old state file, or a bookkeeping entry written
   // before the engine always named one). Say "unrecorded" instead of the `n/a` that
