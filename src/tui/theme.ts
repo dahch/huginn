@@ -51,6 +51,13 @@ export type ThemeToken =
   | "info"
   | "thinker"
   | "executor"
+  /**
+   * The judge role (ADR-80). A slot of its own rather than reusing `executor`:
+   * `REVIEW`/`SECURE_CHECK` run on a model the user chose *because* it is not
+   * the author, and a header painting it in the executor's colour would claim
+   * the two roles are the same.
+   */
+  | "judge"
   | "system"
   | "brand";
 
@@ -74,6 +81,7 @@ export const THEME_TOKENS: readonly ThemeToken[] = [
   "info",
   "thinker",
   "executor",
+  "judge",
   "system",
   "brand",
 ];
@@ -156,6 +164,9 @@ const LEGIBLE_PALETTE: ThemePalette = Object.freeze({
   info: "blue",
   thinker: "magenta",
   executor: "blue",
+  // `judge` stays inside the legible family: `blue`/`magenta` are the accents
+  // that clear 3:1 on white, and the judge still has to read as a third role.
+  judge: "magenta",
   system: "gray",
   brand: "blue",
 });
@@ -197,6 +208,7 @@ const DARK_PALETTE: ThemePalette = Object.freeze({
   info: "cyan",
   thinker: "magenta",
   executor: "green",
+  judge: "cyan",
   system: "#9aa5b1",
   brand: "cyan",
 });
