@@ -21,8 +21,8 @@ import type {
 import { createOpencodePort } from "./agent/drivers/opencode.js";
 import { createRuntimeSink } from "./runtimeEvents";
 import { permissionHandlerFor } from "./permissionPolicy";
-import { getEnginePort, subprocessPermissionMessage } from "./agent/registry.js";
-import type { AgentTarget } from "../agents/integrator.js";
+import { getEnginePort, isRuntimeSelection, subprocessPermissionMessage } from "./agent/registry.js";
+import { runtimeSelectionList, type RuntimeSelection } from "../agents/integrator.js";
 import { MemoryService } from "@dahch/muninn";
 import { resolveDatabasePath } from "@dahch/muninn";
 import { DecisionBroker } from "./decisionBroker";
@@ -208,7 +208,7 @@ export interface LiveEngineOptions {
   client?: OpencodeClient;
   runtime?: RuntimePort | IAgentRuntime;
   /** Optional factory used by `switchRuntime` to resolve a runtime for a target (tests inject stubs). */
-  runtimeFactory?: (target: AgentTarget) => RuntimePort | IAgentRuntime;
+  runtimeFactory?: (target: RuntimeSelection) => RuntimePort | IAgentRuntime;
   /** Initial idea. The TUI sends messages one at a time; headless passes the whole idea here. */
   idea?: string;
   /**
@@ -355,7 +355,7 @@ export class LiveEngine {
   private stage: LiveStage = "refine";
   private scope?: string;
   private idea?: string;
-  private runtimeFactory?: (target: AgentTarget) => RuntimePort | IAgentRuntime;
+  private runtimeFactory?: (target: RuntimeSelection) => RuntimePort | IAgentRuntime;
   private needsSystemPrompt = false;
   /** True once a stored session was adopted by {@link resumeSession} (REV-4B-002). */
   private resumed = false;
@@ -657,7 +657,15 @@ export class LiveEngine {
     agentId: string,
     scope: "session" | "project" | "global" = "session",
   ): Promise<RuntimePort> {
-    const target = agentId as AgentTarget;
+    // Validate here rather than only in the caller: `switchRuntime` is public and
+    // a persisted session replays it, so an unknown id must fail with a sentence
+    // instead of becoming a port with no driver (ADR-77).
+    if (!isRuntimeSelection(agentId)) {
+      throw new Error(
+        `Unknown runtime "${sanitizeTerminalText(agentId)}" — available: ${runtimeSelectionList().join(", ")}`,
+      );
+    }
+    const target: RuntimeSelection = agentId;
     // Switching to the runtime already in use only reopens a session: reusing
     // the port keeps its client/daemon (and an injected fake) instead of dialing
     // a fresh one.
@@ -1274,6 +1282,11 @@ export class LiveEngine {
     return {
       title: `huginn live: ${this.cfg.projectPath}`,
       directory: this.cfg.projectPath,
+      // The runtime that owns its own loop needs the model named here: a guest CLI
+      // keeps its model in its own config, so omitting it was invisible until
+      // `native` refused to start without one (ADR-77). A driver that takes its
+      // model from elsewhere ignores the field.
+      model: formatModel(this.models.executor),
       permissions: this.cfg.permissions,
       sink: this.getSink(),
       onPermission: permissionHandlerFor(this.cfg.permissions, (request) =>

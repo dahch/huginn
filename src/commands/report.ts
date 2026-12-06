@@ -39,6 +39,26 @@ export interface ReceiptView {
   unproven: string[];
   /** True when the lanes came from the phase names, not from the file. */
   derived: boolean;
+  /**
+   * The agent's tool ledger, when the receipt carries one (v3).
+   *
+   * `null` means the receipt predates the ledger or the runtime could not produce
+   * one — deliberately distinct from "the agent made no calls", which is an empty
+   * `calls` array with counts of zero.
+   */
+  tools: {
+    workspaceRoot: string | null;
+    rules: string[];
+    calls: Array<{
+      tool: string;
+      detail: string;
+      outcome: "ok" | "error" | "denied";
+      phase: string | null;
+      durationMs: number | null;
+      rule: string | null;
+    }>;
+    counts: { ok: number; error: number; denied: number };
+  } | null;
 }
 
 function readJson(path: string): Record<string, unknown> | null {
@@ -128,7 +148,7 @@ export function readReceipt(path: string, iteration: number): ReceiptView | unde
   return {
     path,
     iteration,
-    version: raw.version === 2 ? 2 : 1,
+    version: typeof raw.version === "number" ? raw.version : 1,
     profile: asString(raw.profile),
     baseCommit: asString(raw.baseCommit),
     headCommit: asString(raw.headCommit),
@@ -137,6 +157,45 @@ export function readReceipt(path: string, iteration: number): ReceiptView | unde
     lanes,
     unproven: recordedUnproven ?? unprovenClaims(verdicts.map((entry) => entry.phase)),
     derived,
+    tools: readToolLedger(raw.tools),
+  };
+}
+
+/**
+ * Read the v3 tool ledger, defensively.
+ *
+ * Every field is re-validated: a receipt is a file in a repository, so a
+ * hand-edited or truncated one must degrade to "no ledger", never to a crash in
+ * the command whose whole job is telling the truth about evidence.
+ */
+function readToolLedger(value: unknown): ReceiptView["tools"] {
+  if (typeof value !== "object" || value === null) return null;
+  const block = value as Record<string, unknown>;
+  const calls = Array.isArray(block.calls) ? block.calls : [];
+  const parsed = calls
+    .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+    .map((entry) => ({
+      tool: sanitizeTerminalText(asString(entry.tool) ?? "?"),
+      detail: sanitizeTerminalText(asString(entry.detail) ?? ""),
+      outcome: (asString(entry.outcome) === "denied"
+        ? "denied"
+        : asString(entry.outcome) === "error"
+          ? "error"
+          : "ok") as "ok" | "error" | "denied",
+      phase: asString(entry.phase),
+      durationMs: typeof entry.durationMs === "number" ? entry.durationMs : null,
+      rule: asString(entry.rule),
+    }));
+  const counts = { ok: 0, error: 0, denied: 0 };
+  for (const call of parsed) counts[call.outcome] += 1;
+  const rules = Array.isArray(block.rules)
+    ? block.rules.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  return {
+    workspaceRoot: asString(block.workspaceRoot),
+    rules,
+    calls: parsed,
+    counts,
   };
 }
 
@@ -187,12 +246,62 @@ export function formatReceipt(receipt: ReceiptView): string[] {
   lines.push(...laneLines("comprobado — the engine ran it", receipt.lanes.deterministic, "nothing was verified in this iteration"));
   lines.push("");
   lines.push(...laneLines("opinado — a model judged it", receipt.lanes.judgment, "no model-phase ran in this iteration"));
+  if (receipt.tools) {
+    lines.push("");
+    lines.push(...toolLines(receipt.tools));
+  }
   if (receipt.unproven.length > 0) {
     lines.push("");
     lines.push(chalk.bold("  no probado"));
     for (const claim of receipt.unproven) lines.push(chalk.dim(`    · ${claim}`));
   }
   return lines;
+}
+
+/**
+ * The third lane: what the agent *did*.
+ *
+ * A v3 receipt names every tool call, the phase that made it and the policy rule
+ * that refused it, so "the agent said it ran the tests" becomes "these commands
+ * ran, with these exit outcomes, and these calls were refused".
+ */
+function toolLines(tools: NonNullable<ReceiptView["tools"]>): string[] {
+  const { ok, error, denied } = tools.counts;
+  const lines = [
+    chalk.bold(
+      `  hecho — el agente lo ejecutó · ${tools.calls.length} llamada(s): ${ok} ok, ${error} error, ${denied} denegada(s)`,
+    ),
+  ];
+  if (tools.calls.length === 0) {
+    lines.push(chalk.dim("    the runtime kept a ledger and made no tool calls"));
+    return lines;
+  }
+  const rules = tools.rules.length > 0 ? ` · policy: ${tools.rules.join(", ")}` : "";
+  if (tools.workspaceRoot) lines.push(chalk.dim(`    confined to ${tools.workspaceRoot}${rules}`));
+  else if (rules) lines.push(chalk.dim(`    policy: ${tools.rules.join(", ")}`));
+  // Denials first: they are the calls a reader most needs to see.
+  const ordered = [...tools.calls].sort((a, b) => {
+    const rank = (entry: typeof a) => (entry.outcome === "denied" ? 0 : entry.outcome === "error" ? 1 : 2);
+    return rank(a) - rank(b);
+  });
+  const shown = ordered.slice(0, 40);
+  for (const call of shown) {
+    const mark =
+      call.outcome === "denied" ? chalk.red("✗ denied") : call.outcome === "error" ? chalk.yellow("! error") : chalk.green("✓ ok");
+    const phase = call.phase ? chalk.dim(`${call.phase} `) : "";
+    const rule = call.rule ? chalk.dim(` [${call.rule}]`) : "";
+    lines.push(`    ${mark.padEnd(12)} ${phase}${call.tool} ${chalk.dim(boundDetail(call.detail))}${rule}`);
+  }
+  if (ordered.length > shown.length) {
+    lines.push(chalk.dim(`    … ${ordered.length - shown.length} more call(s) in the JSON`));
+  }
+  return lines;
+}
+
+/** Keep one call's detail on one readable line. */
+function boundDetail(detail: string): string {
+  const flat = detail.replace(/\s+/g, " ").trim();
+  return flat.length <= 100 ? flat : `${flat.slice(0, 99)}…`;
 }
 
 export function printReportUsage(): void {

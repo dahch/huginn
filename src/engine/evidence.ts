@@ -87,7 +87,20 @@ export function evidenceBasis(phase: string): string {
  * claims"; a receipt that only lists what passed invites the reader to assume the
  * rest.
  */
-export function unprovenClaims(phases: readonly string[]): string[] {
+export function unprovenClaims(
+  phases: readonly string[],
+  options: {
+    /**
+     * True when the runtime reported a tool ledger for the iteration (ADR-77).
+     *
+     * A guest runtime can only be *pointed* at the worktree, so no receipt can
+     * assert containment. A runtime huginn owns refuses a path outside it through
+     * the tool layer, and the ledger names every call and every denial — so the
+     * same sentence would be a lie in the other direction and is not recorded.
+     */
+    toolLedger?: boolean;
+  } = {},
+): string[] {
   const claims: string[] = [];
   const has = (phase: string): boolean => phases.includes(phase);
   if (has("TEST_MODULE")) {
@@ -96,10 +109,14 @@ export function unprovenClaims(phases: readonly string[]): string[] {
   if (has("SPEC_AUDIT") || has("VALIDATE_STEP") || has("REVIEW")) {
     claims.push("audit verdicts are model judgments, not reproducible checks");
   }
-  // Every driver declares `filesystemIsolation: "worktree"`: the agent is pointed
+  // A guest driver declares `filesystemIsolation: "worktree"`: the agent is pointed
   // at the iteration worktree and nothing stops it writing under `$HOME`, so no
-  // receipt can assert containment.
-  claims.push("no receipt proves the agent stayed inside the worktree");
+  // receipt can assert containment. A runtime with a tool ledger already refuses
+  // those writes and records the refusals, so the claim is dropped there — a
+  // receipt that overstates what it cannot prove is as bad as one that understates.
+  if (options.toolLedger !== true) {
+    claims.push("no receipt proves the agent stayed inside the worktree");
+  }
   return claims;
 }
 

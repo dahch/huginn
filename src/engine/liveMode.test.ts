@@ -616,6 +616,33 @@ describe("LiveEngine flow", () => {
       }
     });
 
+    it("switches to the native runtime, which has no provisioning row (ADR-77)", async () => {
+      // The reported bug: `/agent native` answered "unknown agent target" and the
+      // picker never listed it, because every check compared against AGENT_TARGETS.
+      const engine = new LiveEngine({
+        cfg: makeCfg(),
+        runtime: makeRuntime("opencode", "Mock OpenCode") as any,
+        runtimeFactory: (target) => makeRuntime(target, "Native (huginn owns the loop)") as any,
+      });
+      await engine.start();
+
+      const switcher = await engine.switchRuntime("native");
+      expect(switcher.id).toBe("native");
+      expect(engine.runtime.id).toBe("native");
+    });
+
+    it("refuses an unknown runtime id with a sentence instead of a port with no driver", async () => {
+      const engine = new LiveEngine({
+        cfg: makeCfg(),
+        runtime: makeRuntime("opencode", "Mock OpenCode") as any,
+      });
+      await engine.start();
+
+      await expect(engine.switchRuntime("not-a-runtime")).rejects.toThrow(/Unknown runtime/);
+      // The active runtime is untouched.
+      expect(engine.runtime.id).toBe("opencode");
+    });
+
     it("fails closed on an unavailable runtime and keeps the active runtime", async () => {
       const engine = new LiveEngine({
         cfg: makeCfg(),

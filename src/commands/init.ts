@@ -14,15 +14,30 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import chalk from "chalk";
-import { AGENT_TARGETS, type AgentTarget } from "../agents/integrator.js";
+import {
+  AGENT_TARGETS,
+  NATIVE_RUNTIME_ID,
+  runtimeSelectionList,
+  type AgentTarget,
+  type RuntimeSelection,
+} from "../agents/integrator.js";
 import type { SetupReport } from "../agents/integrator.js";
 import {
   detectAvailableAgents,
   getAgentRuntime,
   isAgentTarget,
+  isRuntimeSelection,
   type RuntimeOptions,
 } from "../engine/agent/registry.js";
+import {
+  normalizeChoices,
+  probeSelectableRuntimes,
+  selectableRuntimes,
+  type PartialRuntimeChoice,
+  type RuntimeChoice,
+} from "../engine/agent/selection.js";
 import type { IAgentRuntime, ModelCatalog, ModelInfo } from "../engine/agent/types.js";
+import type { RuntimePort } from "../engine/agent/port.js";
 import { catalogReasonFromError, discoverModelCatalog } from "../engine/agent/modelCatalog.js";
 import { isGitRepo } from "../engine/diff.js";
 import {
@@ -41,8 +56,30 @@ import { handleSetupCommand } from "./setup.js";
 /** Package manager inferred from the project's lockfile (ADR-26). */
 export type PackageManager = "bun" | "pnpm" | "yarn" | "npm" | "unknown";
 
-/** Single entry of the `detectAvailableAgents` PATH scan. */
-export type AgentDetection = Awaited<ReturnType<typeof detectAvailableAgents>>[number];
+/**
+ * One entry of the availability scan.
+ *
+ * `RuntimeChoice` rather than the raw PATH scan: the agent list must include
+ * `native`, which has no binary for `detectAvailableAgents` to find (ADR-77).
+ */
+export type AgentDetection = RuntimeChoice;
+/** What a caller may answer the scan with: the full row, or the bare detection. */
+
+/**
+ * The default scan: every selectable runtime, native included.
+ *
+ * `detectAvailableAgents` answers "which binaries exist"; `native` has none, so the
+ * wizard asks the selection layer instead. A test can still inject
+ * `detectAgents` and skip both probes.
+ */
+async function defaultRuntimeChoices(pathEnv: string): Promise<RuntimeChoice[]> {
+  return probeSelectableRuntimes({ pathEnv });
+}
+
+/** Normalize whatever a caller's scan answered (a pre-ADR-77 host, or a test). */
+function asChoices(rows: readonly PartialRuntimeChoice[]): RuntimeChoice[] {
+  return normalizeChoices(rows);
+}
 
 /** The agent CLIs called out by AC-26.1; shown first in the wizard. */
 export const PRIMARY_AGENT_CLIS: AgentTarget[] = ["opencode", "claude", "codex", "omp"];
@@ -71,7 +108,7 @@ export interface InitDeps {
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
   /** Readline output stream for the prompts; defaults to `process.stdout`. */
   stdout?: NodeJS.WritableStream & { isTTY?: boolean };
-  detectAgents?: (pathEnv?: string) => Promise<AgentDetection[]>;
+  detectAgents?: (pathEnv?: string) => Promise<Array<PartialRuntimeChoice>>;
   /**
    * `huginn setup` delegation. Resolves with the applied {@link SetupReport}, or
    * `undefined` when no registration happened (the wizard treats that as a
@@ -88,9 +125,9 @@ export interface InitDeps {
    * over it, which is how the numbered-prompt tests keep their seam.
    */
   pickAgent?: (
-    currentAgentId: AgentTarget,
+    currentAgentId: RuntimeSelection,
     detect: () => Promise<AgentDetection[]>,
-  ) => Promise<AgentTarget | undefined>;
+  ) => Promise<RuntimeSelection | undefined>;
   /**
    * Interactive thinker→executor picker (TTY only). Defaults to mounting the
    * console's `ModelPickerModal` with the scope step skipped; injectable so a
@@ -104,7 +141,10 @@ export interface InitDeps {
    * runtime's *discovery* methods (`getModelCatalog`/`getAvailableModels`) — it
    * never starts a daemon or opens a session.
    */
-  getRuntime?: (target: AgentTarget, options?: RuntimeOptions) => IAgentRuntime;
+  getRuntime?: (
+    target: RuntimeSelection,
+    options?: RuntimeOptions,
+  ) => IAgentRuntime | RuntimePort;
   log?: (...parts: unknown[]) => void;
   error?: (...parts: unknown[]) => void;
 }
@@ -123,7 +163,14 @@ export interface InitReport {
   homeDir: string;
   /** Path of the project config; written only when {@link configWritten}. */
   configPath: string;
-  agent: AgentTarget;
+  /**
+   * The selected runtime — a provisioning target or `native` (ADR-77).
+   *
+   * Typed as a {@link RuntimeSelection} rather than an `AgentTarget` because the
+   * wizard's job is to choose what executes the cycle, and `native` has no
+   * provisioning row for the MCP step to write.
+   */
+  agent: RuntimeSelection;
   thinker: string;
   executor: string;
   /** True when the `huginn setup` delegation registered the Muninn MCP. */
@@ -158,7 +205,7 @@ Flags:
   --project <path>              project root to configure (default: cwd)
   --home <path>                 home directory override (mainly for tests)
   --opencode-config-dir <path>  opencode config directory override
-  --agent <target>              pre-select the agent (${AGENT_TARGETS.join(", ")})
+  --agent <runtime>             pre-select the runtime (${runtimeSelectionList().join(", ")})
   --thinker <model>             pre-set the thinker model (default: ${DEFAULT_THINKER_MODEL})
   --executor <model>            pre-set the executor model (default: ${DEFAULT_EXECUTOR_MODEL})
   --yes                         accept every default without prompting
@@ -230,13 +277,27 @@ async function promptChoiceDefault(
  * *list* models).
  */
 async function loadModelCatalog(
-  getRuntime: (target: AgentTarget, options?: RuntimeOptions) => IAgentRuntime,
-  agent: AgentTarget,
+  getRuntime:
+    | ((target: RuntimeSelection, options?: RuntimeOptions) => IAgentRuntime | RuntimePort)
+    | undefined,
+  agent: RuntimeSelection,
   projectPath: string,
 ): Promise<ModelCatalog> {
   try {
-    const runtime = getRuntime(agent, { projectPath });
-    return await discoverModelCatalog(runtime);
+    // An injected factory wins for *every* selection: the seam's contract is
+    // "the caller supplies how a runtime is built", and a test that injects a fake
+    // catalog while choosing native would otherwise spawn the real provider. With
+    // no factory, a CLI target uses its adapter and `native` is asked through its
+    // `RuntimePort` — the same one the engine executes (ADR-77).
+    if (getRuntime !== undefined) {
+      const built = getRuntime(agent, { projectPath });
+      // A caller may hand us either era of the contract; a port answers directly.
+      return "listModels" in built && "createSession" in built
+        ? await (built as RuntimePort).listModels()
+        : await discoverModelCatalog(built as IAgentRuntime);
+    }
+    const { getRuntimePort } = await import("../engine/agent/registry.js");
+    return await getRuntimePort(agent, { projectPath }).listModels();
   } catch (err) {
     // `getRuntime` threw while constructing the adapter (unknown target, bad
     // options): degrade exactly like a failed discovery (REV-508).
@@ -333,7 +394,8 @@ export async function handleInitCommand(
   const canPrompt = interactive && !env.CI && !yes;
   const flagAgent =
     typeof args["--agent"] === "string" ? args["--agent"].trim().toLowerCase() : "";
-  const flagAgentTarget = flagAgent.length > 0 && isAgentTarget(flagAgent) ? flagAgent : undefined;
+  const flagAgentTarget =
+    flagAgent.length > 0 && isRuntimeSelection(flagAgent) ? flagAgent : undefined;
   const flagThinker = typeof args["--thinker"] === "string" ? args["--thinker"].trim() : "";
   const flagExecutor = typeof args["--executor"] === "string" ? args["--executor"].trim() : "";
 
@@ -356,7 +418,7 @@ export async function handleInitCommand(
 
   if (flagAgent.length > 0 && flagAgentTarget === undefined) {
     error(chalk.red(`✖ Unknown agent "${args["--agent"] as string}".`));
-    error(`  Supported targets: ${AGENT_TARGETS.join(", ")}`);
+    error(`  Supported runtimes: ${runtimeSelectionList().join(", ")}`);
     process.exitCode = 1;
     return report;
   }
@@ -381,22 +443,32 @@ export async function handleInitCommand(
   );
 
   log(chalk.bold("\n3. Agent CLIs"));
-  const detectAgents = deps.detectAgents ?? detectAvailableAgents;
-  const detectedAgents = await detectAgents(env.PATH ?? process.env.PATH ?? "");
+  // The scan covers every **selectable runtime**, native included (ADR-77): a
+  // binary scan alone can never find `native`, which has no binary — it is
+  // available when the SDK loads and a provider has credentials.
+  const detectAgents = deps.detectAgents ?? defaultRuntimeChoices;
+  const detectedAgents = asChoices(await detectAgents(env.PATH ?? process.env.PATH ?? ""));
   // Display order: the primary CLIs of AC-26.1 first, then the remaining
   // registry targets in their declared order.
   const ordered = [
     ...PRIMARY_AGENT_CLIS.map((id) => detectedAgents.find((d) => d.id === id)).filter(
       (d): d is AgentDetection => d !== undefined,
     ),
-    ...detectedAgents.filter((d) => !PRIMARY_AGENT_CLIS.includes(d.id)),
+    ...detectedAgents.filter(
+      (d) => !(PRIMARY_AGENT_CLIS as readonly string[]).includes(d.id),
+    ),
   ];
   for (const detection of ordered) {
     const label = detection.id.padEnd(12);
+    const detail = detection.detail;
     log(
       detection.available
-        ? `   ${chalk.green("✔")} ${chalk.cyan(label)} ${chalk.dim(detection.path ?? "on PATH")}`
-        : `   ${chalk.dim("•")} ${chalk.dim(`${label} not installed`)}`,
+        ? `   ${chalk.green("✔")} ${chalk.cyan(label)} ${chalk.dim(detail ?? "on PATH")}`
+        : `   ${chalk.dim("•")} ${chalk.dim(
+            detection.id === NATIVE_RUNTIME_ID
+              ? `${label} no provider credentials`
+              : `${label} not installed`,
+          )}`,
     );
   }
   // The default derives from the SAME ordered list that was just printed, so the
@@ -412,7 +484,7 @@ export async function handleInitCommand(
     const choices =
       availableIds.length > 0
         ? [...availableIds, ...(availableIds.includes(report.agent) ? [] : [report.agent])]
-        : [...AGENT_TARGETS];
+        : [...selectableRuntimes()];
     const promptChoice =
       deps.promptChoice ??
       ((question: string, list: string[], fallback: string) =>
@@ -433,11 +505,11 @@ export async function handleInitCommand(
     const usesPicker = deps.pickAgent !== undefined || (deps.promptChoice === undefined && ownsTerminal);
     if (!usesPicker) {
       const pickedAgent = await promptChoice("   Default agent", choices, report.agent);
-      if (isAgentTarget(pickedAgent)) report.agent = pickedAgent;
+      if (isRuntimeSelection(pickedAgent)) report.agent = pickedAgent;
     } else {
       const pick =
         deps.pickAgent ??
-        (async (current: AgentTarget, detect: () => Promise<AgentDetection[]>) => {
+        (async (current: RuntimeSelection, detect: () => Promise<AgentDetection[]>) => {
           const { pickAgentInteractively } = await import("../tui/pickAgent.js");
           const picked = await pickAgentInteractively({
             currentAgentId: current,
@@ -446,12 +518,18 @@ export async function handleInitCommand(
           });
           return picked?.id;
         });
-      let picked: AgentTarget | undefined;
+      let picked: RuntimeSelection | undefined;
       let mountFailed = false;
       try {
         // Reuse the scan section 3 already printed instead of probing PATH twice.
         picked = await pick(report.agent, async () =>
-          ordered.map(({ id, available, path }) => ({ id, available, path })),
+          ordered.map(({ id, label, available, kind, detail }) => ({
+            id,
+            label,
+            available,
+            kind,
+            ...(detail !== undefined ? { detail } : {}),
+          })),
         );
       } catch {
         mountFailed = true;
@@ -459,15 +537,14 @@ export async function handleInitCommand(
       if (picked !== undefined) report.agent = picked;
       if (mountFailed) {
         const answer = await promptChoice("   Default agent", choices, report.agent);
-        if (isAgentTarget(answer)) report.agent = answer;
+        if (isRuntimeSelection(answer)) report.agent = answer;
       }
     }
 
     // Phase 5: prefer a numbered model picker driven by the runtime's own
     // catalog. The runtime is built *after* the agent is final, from the chosen
     // target, and only ever asked to list models (no daemon, no session).
-    const getRuntime = deps.getRuntime ?? getAgentRuntime;
-    const catalog = await loadModelCatalog(getRuntime, report.agent, projectPath);
+    const catalog = await loadModelCatalog(deps.getRuntime, report.agent, projectPath);
     if (catalog.models.length > 0) {
       log(chalk.dim(`   ${catalog.models.length} models available from ${report.agent}`));
       // Preselect a value that is either an explicit flag or a real catalog id.

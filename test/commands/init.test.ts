@@ -10,7 +10,8 @@ import {
 import { PassThrough, Readable, Writable } from "node:stream";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { AGENT_TARGETS, type SetupReport } from "../../src/agents/integrator.js";
+import { AGENT_TARGETS, NATIVE_RUNTIME_ID, type SetupReport } from "../../src/agents/integrator.js";
+import type { PartialRuntimeChoice } from "../../src/engine/agent/selection.js";
 import { git } from "../../src/engine/diff.js";
 import {
   detectPackageManager,
@@ -67,7 +68,7 @@ function stripAnsi(value: string): string {
 }
 
 /** A full 13-target PATH scan in the real registry order; two are installed. */
-const DETECTED: AgentDetection[] = AGENT_TARGETS.map((id) =>
+const DETECTED: Array<PartialRuntimeChoice> = AGENT_TARGETS.map((id) =>
   id === "claude" || id === "opencode"
     ? { id, available: true, path: `/usr/local/bin/${id}` }
     : { id, available: false },
@@ -187,7 +188,7 @@ async function runInit(
         // Phase 5: a hermetic runtime stub by default, so no test spawns a real
         // agent CLI for the model picker; catalog cases override `getRuntime`.
         getRuntime: () => emptyCatalogRuntime(),
-        detectAgents: async (pathEnv?: string): Promise<AgentDetection[]> => {
+        detectAgents: async (pathEnv?: string): Promise<Array<PartialRuntimeChoice>> => {
           detectCalls.push(pathEnv ?? "");
           return DETECTED;
         },
@@ -781,7 +782,7 @@ describe("huginn init wizard — interactive", () => {
     expect(config.customKey).toBe(7);
   });
 
-  it("offers every AGENT_TARGETS entry when no agent CLI is installed", async () => {
+  it("offers every selectable runtime when no agent CLI is installed", async () => {
     const env = makeEnv();
     const choices: string[][] = [];
     const cap = await runInit(env, {}, {
@@ -795,7 +796,9 @@ describe("huginn init wizard — interactive", () => {
     });
 
     expect(choices).toHaveLength(1);
-    expect(choices[0]).toEqual([...AGENT_TARGETS]);
+    // Native first: the runtime huginn owns is a choice even when no CLI exists,
+    // which is the whole point of ADR-77.
+    expect(choices[0]).toEqual([NATIVE_RUNTIME_ID, ...AGENT_TARGETS]);
     expect(cap.output).toContain("3. Agent CLIs");
     expect(cap.report?.agent).toBe(DEFAULT_AGENT);
     expect(readConfig(env).agent).toBe(DEFAULT_AGENT);
@@ -853,8 +856,13 @@ describe("huginn init wizard — interactive", () => {
 });
 
 describe("huginn init prompt implementations (real readline)", () => {
-  /** No agent CLI installed, so the fallback choice list is AGENT_TARGETS. */
+  /**
+   * No agent CLI installed, so the fallback choice list is every **selectable
+   * runtime**, native first (ADR-77) — the wizard can choose the loop huginn owns
+   * even on a machine with no agent binary at all.
+   */
   const noAgents: InitDeps = { detectAgents: async () => [] };
+  const SELECTABLE = [NATIVE_RUNTIME_ID, ...AGENT_TARGETS];
 
   it("selects the agent by number and keeps the typed models", async () => {
     const env = makeEnv();
@@ -862,17 +870,17 @@ describe("huginn init prompt implementations (real readline)", () => {
 
     // the numbered list is printed by the real promptChoiceDefault
     expect(cap.output).toContain("Default agent");
-    expect(cap.output).toContain(`   1) ${AGENT_TARGETS[0]}`);
-    expect(cap.output).toContain(`   2) ${AGENT_TARGETS[1]}`);
+    expect(cap.output).toContain(`   1) ${SELECTABLE[0]}`);
+    expect(cap.output).toContain(`   2) ${SELECTABLE[1]}`);
     expect(cap.output).not.toContain("non-interactive");
-    expect(cap.report?.agent).toBe(AGENT_TARGETS[1]);
+    expect(cap.report?.agent).toBe(SELECTABLE[1]);
     expect(cap.stdin.remaining()).toBe(0);
     expect(readConfig(env)).toEqual({
-      agent: AGENT_TARGETS[1],
+      agent: SELECTABLE[1],
       thinker: "vendor/thinker",
       executor: "vendor/executor",
     });
-    expect(cap.setupCalls[0]["--agent"]).toBe(AGENT_TARGETS[1]);
+    expect(cap.setupCalls[0]["--agent"]).toBe(SELECTABLE[1]);
   });
 
   it("accepts a choice typed by name", async () => {
@@ -901,7 +909,7 @@ describe("huginn init prompt implementations (real readline)", () => {
 
     // promptChoiceDefault still printed its numbered list...
     expect(cap.output).toContain("Default agent");
-    expect(cap.output).toContain(`   1) ${AGENT_TARGETS[0]}`);
+    expect(cap.output).toContain(`   1) ${SELECTABLE[0]}`);
     // ...but askLine resolved every answer to the documented fallback
     expect(cap.report?.agent).toBe(DEFAULT_AGENT);
     expect(readConfig(env)).toEqual({
@@ -1180,7 +1188,8 @@ describe("huginn init wizard — Phase 5 model picker", () => {
     expect(cap.output).toContain("Thinker model");
     expect(cap.stdin.remaining()).toBe(0);
     expect(readConfig(env)).toEqual({
-      agent: AGENT_TARGETS[0],
+      // Answer "1" is the first selectable runtime, which is native (ADR-77).
+      agent: NATIVE_RUNTIME_ID,
       thinker: "vendor/think",
       executor: "vendor/exec",
     });
@@ -1227,7 +1236,8 @@ describe("huginn init wizard — Phase 5 model picker", () => {
     expect(cap.output).toContain("   2) acme/beta");
     expect(cap.stdin.remaining()).toBe(0);
     expect(readConfig(env)).toEqual({
-      agent: AGENT_TARGETS[0],
+      // "1" selects the first selectable runtime: native (ADR-77).
+      agent: NATIVE_RUNTIME_ID,
       thinker: "acme/beta",
       executor: "acme/alpha",
     });

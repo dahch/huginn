@@ -15,6 +15,7 @@ import { events } from "./engineEvents";
 import { git } from "./diff";
 import { treeHash } from "./receipts";
 import { WorktreeManager, sandboxPath, type Sandbox, type PromoteResult } from "./worktree";
+import type { RuntimePort } from "./agent/port.js";
 import { freshState } from "../state/store";
 import { MemoryService } from "@dahch/muninn";
 import type { RunConfig } from "../config";
@@ -385,6 +386,75 @@ describe("CycleEngine run loop", () => {
     ) as { profile: string; usage: unknown };
     expect(receipt.profile).toBe("lite");
     expect(receipt.usage).toEqual({ inputTokens: 1200, outputTokens: 300, costUsd: 0.02 });
+  });
+
+  it("records the native runtime's tool ledger in the receipt (ADR-77)", async () => {
+    // The v3 block: a runtime that owns its loop reports every call, including the
+    // ones huginn refused. A guest runtime cannot fill this, which is why the block
+    // is absent rather than empty when there is no ledger.
+    const port = createPiSdkPort({
+      async createSession() {
+        return {
+          id: "native-lite",
+          async prompt() {
+            writeFileSync(join(dir, "feature.ts"), "export const answer = 42;\n");
+            return "implemented";
+          },
+          async setModel() {},
+          async interrupt() {},
+          async dispose() {},
+          usage() {
+            return { inputTokens: 800, outputTokens: 100, costUsd: 0.01 };
+          },
+        };
+      },
+      async listModels() {
+        return [];
+      },
+    });
+    // The port's session is the seam the engine reads; attach the ledger methods a
+    // native driver provides.
+    const wrapped: RuntimePort = {
+      ...port,
+      async createSession(options) {
+        const session = await port.createSession(options);
+        // One ledger per session, as a real driver reports: the engine accumulates
+        // them across the phases, so COMMIT_ALL must not inherit EXECUTE's calls.
+        const isExecute = String(options?.title ?? "").toUpperCase().includes("EXECUTE");
+        return Object.assign(session, {
+          toolLedger: () => isExecute ? [
+            { name: "read_file", detail: "src/a.ts", outcome: "ok" as const, durationMs: 2 },
+            { name: "write_file", detail: "src/b.ts", outcome: "ok" as const, durationMs: 3 },
+            {
+              name: "run_command",
+              detail: "git push",
+              outcome: "denied" as const,
+              rule: "command-denied",
+            },
+          ] : [],
+          toolPolicy: () => ["workspace-containment", "command-denylist"],
+        });
+      },
+    };
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ profile: "lite" }),
+      runtime: wrapped,
+      plan: makePlan(),
+    });
+    const outcome = await engine.run();
+    expect(outcome.reason).toBe("completed");
+
+    const receipt = JSON.parse(
+      readFileSync(join(dir, ".huginn", "receipts", "iter-1.json"), "utf8"),
+    ) as {
+      version: number;
+      tools?: { counts: { ok: number; error: number; denied: number }; rules: string[]; calls: unknown[] };
+    };
+    expect(receipt.version).toBe(3);
+    expect(receipt.tools?.calls).toHaveLength(3);
+    expect(receipt.tools?.counts).toEqual({ ok: 2, error: 0, denied: 1 });
+    expect(receipt.tools?.rules).toEqual(["workspace-containment", "command-denylist"]);
   });
 
   it("runs strict-tdd's tests before AND after EXECUTE (REV-002)", async () => {

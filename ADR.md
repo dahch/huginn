@@ -2375,6 +2375,44 @@ avoids. They are ordered by how central the decision is to the design.
     and tests were updated in the same commit).
 
 
+## ADR-74: The output panel wraps once, then scrolls by terminal rows
+
+- **Date**: 2026-11-02
+- **Status**: Accepted
+- **Context**: The run dashboard's output panel handed each source line to Ink with
+  `wrap="truncate"` and derived its scroll offset from `streamLines.length`, so a long report line
+  was cut with `…` and the hidden part could not be reached by any key. The live stream had the same
+  mismatch in a quieter form: its card wrapped lines, but its scroll count still used the unwrapped
+  buffer. Two surfaces, two row models, one bug.
+- **Decision**:
+  1. `markdownBlockRows(lines, width, colorFor?)` is the pure formatter for a whole block and returns
+     one `MdSegment[]` per terminal row. Contiguous tables are expanded through `tableBlock` (column
+     widths need the whole block); every other line is `wrapSegments(markdownSegments(line, color,
+     width), width)`, so a styled span is never cut mid-markup. `MarkdownBlock` is reimplemented on
+     top of it and has no wrapping path of its own.
+  2. Both dashboards `useMemo` those rows on the text and the body width only — never per spinner
+     frame — and derive `maxScroll` from `rows.length - visibleRows`. They slice rows, not source
+     lines, so the scroll indicator and the frame agree with what is painted.
+  3. The stream buffer keeps the newest `MAX_STREAM_ROWS` (2 000) formatted rows; the cap is applied
+     before `maxScroll`, so the end of a runaway phase is reachable and the scroll range never claims
+     rows the buffer no longer holds.
+  4. In the run dashboard `z` is a view toggle that hides `PIPELINE` and gives the output panel the
+     full content width; a second press restores the split. `y` copies the original markdown (the
+     report or the stream buffer, never the wrapped rows) through `copyToTerminal`, exactly one
+     OSC 52 sequence per press.
+- **Alternatives rejected**: (a) keep truncation and raise the line width — the text is still lost at
+  any finite width; (b) let Ink wrap and count source lines — that is the original bug, and a text
+  node claiming one row while painting several corrupts the card; (c) wrap inside `StreamCard` per
+  frame — a 60 KB report would be reformatted on every tick; (d) give the run dashboard a separate
+  scrolling implementation — the live and run panels would drift again; (e) copy the wrapped rows —
+  the clipboard would receive layout artefacts instead of the report.
+- **Consequences**:
+  - *Positive*: a long report is readable end to end, the scroll indicator is honest on both
+    surfaces, and `z`/`y` make the run panel usable without leaving the dashboard.
+  - *Negative*: the scroll offset is measured in painted rows, so a terminal resize can change the
+    row count under a saved offset (the clamp keeps the view in range); the 2 000-row cap drops the
+    oldest rows of an exceptionally long stream; and every new output surface must use
+    `markdownBlockRows` rather than introducing another wrapper.
 ## ADR-75: The sandbox is declared, not implied — and a write outside it is reported, not prevented
 
 - **Date**: 2026-11-07
@@ -2418,44 +2456,6 @@ avoids. They are ordered by how central the decision is to the design.
   cost is one stat per watched path per phase, and a warning that will fire on any agent-config change
   a run legitimately causes — which is the point.
 
-## ADR-74: The output panel wraps once, then scrolls by terminal rows
-
-- **Date**: 2026-11-02
-- **Status**: Accepted
-- **Context**: The run dashboard's output panel handed each source line to Ink with
-  `wrap="truncate"` and derived its scroll offset from `streamLines.length`, so a long report line
-  was cut with `…` and the hidden part could not be reached by any key. The live stream had the same
-  mismatch in a quieter form: its card wrapped lines, but its scroll count still used the unwrapped
-  buffer. Two surfaces, two row models, one bug.
-- **Decision**:
-  1. `markdownBlockRows(lines, width, colorFor?)` is the pure formatter for a whole block and returns
-     one `MdSegment[]` per terminal row. Contiguous tables are expanded through `tableBlock` (column
-     widths need the whole block); every other line is `wrapSegments(markdownSegments(line, color,
-     width), width)`, so a styled span is never cut mid-markup. `MarkdownBlock` is reimplemented on
-     top of it and has no wrapping path of its own.
-  2. Both dashboards `useMemo` those rows on the text and the body width only — never per spinner
-     frame — and derive `maxScroll` from `rows.length - visibleRows`. They slice rows, not source
-     lines, so the scroll indicator and the frame agree with what is painted.
-  3. The stream buffer keeps the newest `MAX_STREAM_ROWS` (2 000) formatted rows; the cap is applied
-     before `maxScroll`, so the end of a runaway phase is reachable and the scroll range never claims
-     rows the buffer no longer holds.
-  4. In the run dashboard `z` is a view toggle that hides `PIPELINE` and gives the output panel the
-     full content width; a second press restores the split. `y` copies the original markdown (the
-     report or the stream buffer, never the wrapped rows) through `copyToTerminal`, exactly one
-     OSC 52 sequence per press.
-- **Alternatives rejected**: (a) keep truncation and raise the line width — the text is still lost at
-  any finite width; (b) let Ink wrap and count source lines — that is the original bug, and a text
-  node claiming one row while painting several corrupts the card; (c) wrap inside `StreamCard` per
-  frame — a 60 KB report would be reformatted on every tick; (d) give the run dashboard a separate
-  scrolling implementation — the live and run panels would drift again; (e) copy the wrapped rows —
-  the clipboard would receive layout artefacts instead of the report.
-- **Consequences**:
-  - *Positive*: a long report is readable end to end, the scroll indicator is honest on both
-    surfaces, and `z`/`y` make the run panel usable without leaving the dashboard.
-  - *Negative*: the scroll offset is measured in painted rows, so a terminal resize can change the
-    row count under a saved offset (the clamp keeps the view in range); the 2 000-row cap drops the
-    oldest rows of an exceptionally long stream; and every new output surface must use
-    `markdownBlockRows` rather than introducing another wrapper.
 ## ADR-76: Sandbox links are plumbing, and a poisoned branch is scrubbed deterministically
 
 - **Date**: 2026-11-16
@@ -2506,3 +2506,233 @@ avoids. They are ordered by how central the decision is to the design.
     exclusion is untracked-only — that asymmetry must be preserved by any future change here — and the
     scrub adds one `chore(iter-N): drop sandbox artifacts` commit to a branch, which shows up in
     `git log` of a promoted iteration (by design: it is a real change).
+
+## ADR-77: huginn owns the agent loop behind the RuntimePort, and the six hosted agents become guests
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: `RuntimePort` (ADR-21) made huginn agent-agnostic, and the price of that
+  abstraction is now visible in `RUNTIMES.md`. Six drivers, ~7,600 lines and ~6,500 lines of
+  tests exist to translate six dialects of "what can I promise": `codex` has no abort, no
+  streaming, no approvals and no catalog; `pi` exposes no permission API at all; `qwen`, `kimi`
+  and `claude` are verified by contract, not against a provider; `opencode` is the only complete
+  one and its v2 migration is still in progress. Every capability a driver cannot honour is
+  either `false` on the port or fails closed, which is honest and useless in equal measure.
+  Three things huginn can never do while the loop belongs to somebody else, and each is a
+  documented gap rather than an oversight:
+  1. **Containment.** ADR-75 states it plainly: `--sandbox` points the agent at a worktree, and
+     "a write outside it is reported, not prevented" — with an in-process runtime there is not
+     even a command log. `homeGuard` exists to report what it cannot stop.
+  2. **Context.** Muninn is the context engine (ADR-58), but it reaches an agent as an MCP server
+     that every provisioning target must be configured for, and a subprocess runtime gives huginn
+     no client at all. Whether memory is consulted is the agent's decision.
+  3. **Evidence.** The receipt can say which phases ran and which commits exist. It cannot say
+     which files were read, which commands were executed, or which of the agent's attempts was
+     refused, because nobody inside the loop was keeping that list.
+- **Decision**: implement a **native runtime** (`RuntimeId: "native"`, `src/engine/agent/drivers/
+  native.ts`) that owns the loop in process on `@strands-agents/sdk` 1.28.0, and register it on
+  the *same* `RuntimePort` the guest drivers implement. The pipeline is untouched: ADR-1's
+  `STEP_BY_PHASE`, ADR-3's fail-closed gates and ADR-59's deterministic `VERIFY`/`COMMIT_ALL`
+  remain the only thing that decides whether an iteration passes. What changes is who executes a
+  phase's instruction:
+  1. **The policy is a gate, not an advisory.** `src/engine/policy.ts` decides every tool call
+     before it runs: paths must resolve inside the workspace (lexically *and* through
+     `realpathSync`, so a planted symlink is refused), a read-only phase refuses the write tools
+     outright, and a command denylist refuses privilege escalation, recursive deletes outside the
+     workspace, downloaded scripts piped into a shell, `git push`, the git commands that discard
+     the iteration's work, and `chmod 777`. A write to `.git/hooks/`, `.git/config`, `.harness/` or
+     `.huginn/state.json` is refused too: a hook is content the next `git` command executes, and the
+     state file is what the engine reads back to decide a resume is safe. `.huginn/policy.json` can add rules and a per-phase
+     call budget; a malformed file makes the runtime refuse to start rather than run with fewer
+     rules than the user wrote.
+  2. **The tool set is huginn's, and it is small.** `read_file`, `write_file`, `edit_file`,
+     `list_dir`, `search_files`, `run_command`. `run_command` reuses the bounded, hardened runner
+     `verify.ts` already uses (64 KiB capture, process-group kill on timeout, signal-vs-exit
+     distinction), so a crash is never mistaken for a failing test. Every call — allowed, failed
+     or denied — lands in a ledger.
+  3. **Verdicts become fields.** The four gate phases pass a `zod` schema as
+     `structuredOutputSchema`, which the SDK converts into a forced tool call and validates; a
+     plain-text answer is retried rather than believed. `src/engine/verdict.ts` maps the answer
+     onto the engine's existing `Verdict` vocabulary and downgrades a `pass` that carries
+     findings to `warning`. The prose parsers stay for guest runtimes and as the fallback, so
+     nothing gets more permissive.
+  4. **Retrieval is a call, not an integration.** Before a model call the driver asks Muninn for
+     a bounded block (4 KiB, wrapped as untrusted data per ADR-41) and prepends it; a failure
+     returns no block and never fails a phase. The MCP server remains for the guests.
+  5. **The receipt grows a third lane.** `IterationReceipt.version: 3` adds `tools: {
+     workspaceRoot, rules, calls[], counts }`. The block is **absent**, not empty, when a runtime
+     has no ledger, so "no calls" and "no ledger" stay distinguishable; `huginn report` prints it
+     as "hecho — el agente lo ejecutó" with denials sorted first. When a ledger exists,
+     `unprovenClaims` drops the "no receipt proves the agent stayed inside the worktree" line —
+     that claim is true of a guest and false of a run whose every write went through the gate.
+  6. **Permissions are real.** `--permissions ask` registers an `InterventionHandler` that asks
+     the engine's decision broker before `write_file`/`edit_file`/`run_command`;
+     `--permissions deny` refuses without asking; `onError: "deny"` makes an unanswered
+     permission a refusal. Reads are never asked about, because a mode that taxes every `read_file`
+     is a mode nobody leaves on.
+- **Alternatives rejected**:
+  - *Keep consuming agents only (status quo)* — it is defensible, and it is why the pricing is
+    flat, but the three gaps above are structural rather than unfixed, and each new runtime adds
+    ~1,250 lines of driver plus ~1,000 of tests to a maintenance surface that already carries six.
+  - *Delete the guest drivers and keep only the native one* — it throws away the only way to run
+    huginn on a flat-rate subscription (Claude Code, Codex), and it removes the reference
+    implementation the native loop has to be measured against. The bank in
+    `docs/DECISION-2026-11.md` is the judge, and it needs both sides to run.
+  - *Turn the phases into tools the model calls ("huginn as an agent")* — the model would decide
+    whether to audit, and ADR-3's fail-closed gate would become a suggestion. `SPEC_AUDIT` is the
+    phase that proves the contract; a model that can skip it deletes the product.
+  - *Build the loop from scratch without an SDK* — the loop is the cheap part; the tool schema
+    derivation, structured-output retry machinery, intervention ordering and hook taxonomy are
+    the expensive part, and `@strands-agents/sdk` is 1.x with a strict semver policy and an
+    Apache-2.0 licence. Imported lazily, so a run that never selects `native` pays nothing.
+- **Consequences**:
+  - *Positive*: a write outside the worktree is now refused before it happens and recorded when
+    it is refused; the receipt states what the agent did, not only what the engine checked; memory
+    is a hook instead of a per-agent installation; verdicts are fields instead of 80 lines of
+    regex with negation heuristics; and one loop replaces six dialects for the paths that matter,
+    with the guests retained for subscription users.
+  - *Negative*: the native runtime is **worse at coding than Claude Code or Codex today**, because
+    the model-specific prompt and tool tuning those products carry is not reproduced here. That is
+    a measurement question, not a belief: the 59-cell bank must be run with `--agent native`
+    before it becomes the documented default, and until it wins the guests stay listed and
+    supported. The second cost is billing: a native run pays per token, where a guest run often
+    rides a flat subscription, which is why `--profile lite`, a cheap model per phase
+    (`modelRouter`) and the vendor's prompt caching are part of the feature rather than advice.
+  - *Neutral*: `native` is a runtime without a provisioning row. It is not in `AGENT_TARGETS`,
+    `huginn setup` writes nothing for it, and `RuntimeSelection` (thirteen provisioning targets
+    plus `native`) is the union a user may name in `--agent` or persist in `agent`.
+
+## ADR-78: A runtime is selectable everywhere, and "provisionable" is not "runnable"
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: ADR-77 added `native` as a runtime and taught the **engine** to run it, but not
+  the surfaces around the engine. Every one of them asked `isAgentTarget(...)` — a predicate over
+  the thirteen **provisioning** destinations, the places `huginn setup` writes an MCP entry — so
+  the runtime huginn owns was invisible or refused in six places at once: `/agent native` in the
+  live console answered "Unknown agent target"; the live picker built its rows from
+  `AGENT_TARGETS`, so a machine with credentials and no agent CLI showed an empty modal; the
+  wizard's `--agent native` was rejected and its choice list omitted it; `switchRuntime` cast an
+  arbitrary string to `AgentTarget` and would have produced a port with no identity, because
+  `runtimeIdForTarget("native")` is `undefined`; live mode never passed a model to
+  `createSession`, which no guest noticed because each keeps its own model in its own config; and
+  `huginn config set --agent native` validated against the target list. The bug was not one
+  missing `if`: it was that the codebase had no name for "something that can execute a cycle".
+- **Decision**: introduce the missing layer, and route every surface through it.
+  1. **`src/engine/agent/selection.ts` is the one list.** `selectableRuntimes()` is
+     `[native, ...AGENT_TARGETS]`; `isRuntimeSelection()` is the predicate the CLI, the console,
+     the wizard and the engine call; `runtimeLabel()` is the one label lookup. A surface that
+     enumerates or validates a runtime and does not use this module is now a defect by
+     construction, not a judgement call.
+  2. **Availability is probed, not assumed.** `probeSelectableRuntimes()` answers a row per
+     selectable runtime: the PATH scan for targets, `probeNativeAvailability()` for `native` —
+     which is available when the SDK loads **and** a provider has credentials, because there is no
+     binary to find. A probe that throws yields an unavailable row **with its reason**; dropping a
+     broken runtime is how "it doesn't support that" becomes a bug report.
+  3. **The picker shows what the machine has, in probe order.** Rows come from the probe, `native`
+     first, and the old fallback survives: when nothing is available, every selectable runtime is
+     listed as unavailable, because an empty modal explains nothing. `native` is reachable with
+     `j`/`k` like any other row.
+  4. **A pre-ADR-77 probe answer is still accepted.** `normalizeChoices()` fills the label, the
+     detail and the kind from a bare `{ id, available, path }`, so an embedder — and every test
+     written before this layer existed — keeps working. The seam had no reason to break.
+  5. **`switchRuntime` validates instead of casting.** An unknown id fails with a sentence naming
+     the selectable runtimes; the active runtime is untouched. The legacy bridge passes `native`
+     through instead of mapping it through the target table, and `InitReport.agent`,
+     `init`'s scan, `pickAgent`, `AgentPickerModal` and the wizard's `--agent` all carry
+     `RuntimeSelection`.
+  6. **Live sessions name their model.** `sessionOptions()` now sends the executor, because a
+     runtime that owns its loop cannot inherit one from a CLI's config. Guest drivers ignore the
+     field; `native` required it, and the omission only surfaced when live tried to start on
+     `native`.
+  7. **`huginn setup` still means provisioning.** Its help now says so out loud: `native` reads
+     Muninn through an in-process hook, so `setup` writes nothing for it and `homeGuard` watches no
+     path for it — it has no MCP file to guard, and inventing one would report phantom changes.
+- **Alternatives rejected**:
+  - *Add `native` to `AGENT_TARGETS`* — it has no binary, no MCP paths and no rules file, so every
+    provisioning row would be a lie, `huginn setup` would try to write three files that do not
+    exist, and `detectAvailableAgents` would scan PATH for a binary nobody can install.
+  - *Keep `isAgentTarget` and special-case `native` at each call site* — that is what produced the
+    bug: six sites, six chances to forget, and no place where the rule is stated once.
+  - *Show every runtime in the picker regardless of availability* — it made the user scroll past
+    binaries that are not installed, which the previous picker had already been fixed to stop
+    doing.
+- **Consequences**:
+  - *Positive*: `--agent native` works from `run`, `live`, `init`, `config set`, `/agent` and the
+    picker; a machine with no agent CLI can still use huginn; `switchRuntime` cannot produce a port
+    without a driver; and "what can execute" has one definition instead of thirteen comparisons.
+  - *Negative*: the picker now lists a runtime that costs money per token next to runtimes that may
+    ride a flat subscription, so the label says "Native (huginn owns the loop)" rather than hiding
+    the difference; and `RuntimeSelection` is a second union a new caller must learn, which is the
+    price of not overloading `AgentTarget` any further.
+  - *Neutral*: `generic` remains a bridge and is still not selectable by name; `native` remains a
+    runtime without a provisioning row, and `huginn setup` continues to enumerate exactly thirteen
+    targets.
+
+## ADR-79: Providers are data, and discovery is the default
+
+- **Date**: 2026-12-06
+- **Status**: Accepted
+- **Context**: ADR-77 gave huginn its own agent loop, and left the provider table as a
+  hardcoded list of seven presets plus a `HUGINN_NATIVE_PROVIDERS` environment variable. Three
+  consequences followed, and each one was a wall between a user and their own endpoint: an
+  OpenAI-compatible gateway could not be **persisted** (only exported, per shell, forever); the
+  catalog listed the models this build happened to know by name rather than the ones the endpoint
+  actually serves; and nothing captured the model's **context window**, so the loop ran with the
+  SDK's assumed value while the endpoint might serve four times that — or a quarter of it. The
+  provider table was a guess about somebody else's deployment.
+- **Decision**:
+  1. **`providers` is a config key.** `.huginn/config.json` and `~/.huginn/config.json` accept
+     `{ "providers": { "<id>": { "baseUrl", "format", "apiKeyEnv"|"apiKey", "label", "models",
+     "discoverModels", "contextWindow", "contextWindowByModel" } } }`. Project wins a name
+     collision with the user config, and a configured provider wins a collision with a built-in
+     preset of the same id — the user's endpoint replaces the default rather than shadowing it.
+  2. **OpenAI is the default format**, because it is the one wire format that every gateway, local
+     server and reseller implements. `format` selects `openai`, `anthropic`, `google` or `bedrock`
+     when it is not. An entry with no key is treated as a local/private server, not as a mistake.
+  3. **Discovery is the default.** `GET {baseUrl}/models` with `Authorization: Bearer <key>` is
+     asked for every provider that can answer — keyless, or with a key present — and its answer is
+     the catalog. `discoverModels: false` turns it off for an endpoint with no such route, and a
+     declared `models` list fills in what discovery did not mention. Nothing is listed for a
+     provider that did not answer (ADR-78's rule, kept).
+  4. **Context windows are captured, not assumed.** The endpoint's own field is read in every
+     spelling a real gateway is known to send (`context_length`, `context_window`, `max_model_len`,
+     `max_input_tokens`, `top_provider.context_length`, `meta.n_ctx_train`, `limits.contextWindow`).
+     A model whose provider says nothing inherits the provider-wide `contextWindow`, then the
+     per-model `contextWindowByModel`; with neither, it reports **no** window rather than a guess.
+     The resolved number reaches the SDK model as `contextWindowLimit`, so the window the picker
+     shows, the window `doctor` reports and the window the loop sizes its context against are one
+     value.
+  5. **A malformed entry is reported, never dropped.** `providerConfigProblems()` names the path
+     (`providers["gw"].baseUrl is required`), `huginn doctor` prints the list as its own check, and
+     a model reference to a provider that was never declared fails with the declaration shape in
+     the message. A `providers` block that exists but cannot be parsed is worse than none: the user
+     believes an endpoint is configured.
+  6. **The environment escape hatches survive.** `HUGINN_NATIVE_PROVIDERS` + `<ID>_BASE_URL` still
+     work for a setup that predates this decision, and the key-file fallback
+     (`~/.pi/agent/auth.json`) is unchanged.
+- **Alternatives rejected**:
+  - *A config file per provider (a directory of them)* — one `providers` object is one read, one
+    validation pass and one precedence rule; a directory adds discovery order and permissions
+    questions for no gain at this size.
+  - *Only environment variables, as before* — that is what made the gateway unpersistable: a user
+    with three projects and two gateways had to export per shell, and `huginn doctor` could not
+    see any of it.
+  - *Trust a static model list and skip discovery* — the list is this build's memory of somebody
+    else's deployment; it went stale the day it was written, and serving it as availability is the
+    failure mode ADR-27 spent a revision removing.
+  - *Guess a context window when the provider is silent* — the guess becomes a truncation or an
+    overflow, and neither is visible from the outside; "the endpoint did not say" is a fact worth
+    reporting.
+- **Consequences**:
+  - *Positive*: any OpenAI-compatible endpoint is one config entry away, with its real models and
+    their real windows; the window is used, not just displayed; a typo is caught by `doctor`
+    instead of by the first turn; and `native` stops being a runtime that only knows the providers
+    huginn shipped with.
+  - *Negative*: a catalog now costs one HTTP request per usable provider (bounded at 1.5 s, and
+    skipped entirely for a provider with no key), which is why `discoverModels` exists; and the
+    config carries a `providers` block that the wizard does not write yet — a hand edit is the
+    documented path, with `doctor` as the check.
+  - *Neutral*: an inlined `apiKey` is supported because a throwaway local gateway should not need
+    an export line, but `apiKeyEnv` and the key file remain the recommended shapes and the docs say
+    so.

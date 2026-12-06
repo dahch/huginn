@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+### Added
+
+- **A runtime that owns its loop, for the three things a hosted agent cannot give you.** `--agent native`
+  (ADR-77) executes the phase on huginn's own in-process loop over `@strands-agents/sdk` 1.28.0, behind the
+  `RuntimePort` the six guest drivers already implement, with the pipeline untouched. What that buys:
+  **containment** — `src/engine/policy.ts` decides every tool call before it runs, so a path outside the
+  worktree (including one reached through a planted symlink) is refused rather than reported afterwards, and
+  the read-only phases refuse the write tools outright; **context** — Muninn retrieval becomes a call huginn
+  makes before a model turn instead of an MCP server every agent has to be configured for; and **evidence** —
+  the receipt grows to `version: 3` with a `tools` block naming every call, its outcome, the phase and the
+  rule that refused it, which `huginn report` prints as a third lane with denials first. The gate phases now
+  answer in a `zod` schema the SDK enforces, so a verdict is a field instead of a paragraph parsed by regex
+  (the prose parsers stay as the guest fallback). `--permissions ask` and `deny` are honoured through an
+  intervention handler that asks the decision broker before a write or a command, and fails closed when the
+  answer does not come. Verified end to end on a local Ollama model (a whole `lite` iteration, 9 tool calls,
+  19,228/1,247 tokens, `bun test` green in VERIFY, deterministic commit) and against the same conformance
+  suite as the other drivers (12/12). **Not the default**: the hosted agents still carry model-specific
+  prompt and tool tuning this loop does not reproduce, so `native` stays opt-in until it wins the 59-cell
+  bank; [RUNTIMES.md](RUNTIMES.md) states that limit next to the capability table.
+- **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
+  tool budget. A malformed file stops the runtime with the parse error instead of running with fewer rules
+  than were written.
+- **Providers are configurable (ADR-79), and discovery is the default.** The native runtime had a hardcoded
+  provider table: an OpenAI-compatible gateway could only be exported per shell, the catalog listed
+  the models this build knew by name rather than the ones the endpoint serves, and nothing captured
+  a model's context window. `providers` is now a config key (project and user, project wins) in the
+  OpenAI wire format by default, with `apiKeyEnv`/`apiKey`, `models`, `discoverModels`,
+  `contextWindow` and `contextWindowByModel`. For every provider that can answer, huginn asks
+  `GET /models` with the configured key and takes the answer as the catalog, reading the context
+  window from every field a real gateway sends (`context_length`, `max_model_len`,
+  `top_provider.context_length`, …). The resolved window reaches the SDK model as
+  `contextWindowLimit`, so the picker, `doctor` and the loop size the context to the same number
+  instead of the SDK's assumption. A malformed entry is reported with its path by `huginn doctor`
+  (new `providers` check) and in the error a run fails with, never silently dropped. Verified end
+  to end: a config-declared `acme` provider served a model with `context_length: 131072`, received
+  `Bearer sk-acme-test`, and completed a `lite` iteration through the real `CycleEngine`.
+- **`native` is selectable everywhere a runtime is.** ADR-77 taught the engine to run huginn's own
+  loop; the surfaces around it still validated against the thirteen **provisioning** targets, so
+  `/agent native` answered "Unknown agent target", the live picker (whose rows came from
+  `AGENT_TARGETS`) showed nothing on a machine with credentials and no agent CLI, `huginn init`
+  rejected the flag, and `switchRuntime` would have built a port with no identity because
+  `runtimeIdForTarget("native")` is `undefined`. A new `src/engine/agent/selection.ts` is the one
+  list of runnable things (`selectableRuntimes`, `isRuntimeSelection`, `runtimeLabel`) with one
+  availability probe that answers `native` from the SDK plus credentials and the targets from
+  PATH; every surface now goes through it. Two bugs found on the way: live mode never passed a
+  model to `createSession` (invisible on guests, which keep their own), and a pre-ADR-77 probe
+  answer is still accepted so an embedder does not break. `huginn config set --agent native` →
+  `huginn run` and `huginn live --continue` are verified end to end on a real model.
+- **`commandcode` joins the native providers**, because a machine already signed in to an
+  OpenAI-compatible gateway should not have to export its key again: the driver reads
+  `~/.pi/agent/auth.json` after the environment variables, so
+  `huginn run --agent native --executor commandcode/deepseek/deepseek-v4.1-flash` works on a box where
+  `pi` is signed in. Verified end to end through the CLI: a `lite` iteration in 50.6 s with a
+  `DeepSeek v4.1 flash` executor, 9 tool calls, `bun test` green in VERIFY, and a `VALIDATE_STEP`
+  returning `blocked` in the schema with verified findings.
+- **A runtime catalog that discovers local models.** `huginn runtime list --check` and the model picker now
+  ask a local OpenAI-compatible server (`ollama`'s `/v1/models`, with a 1.5 s bound) what it actually serves,
+  so the native runtime lists the models that exist instead of a hardcoded guess.
+
 ### Documentation
 
 - **The repository gets a door, and a filter.** Engineering is not discovered through a README: it is

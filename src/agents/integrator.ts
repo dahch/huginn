@@ -59,10 +59,41 @@ export type AgentTarget = ProvisioningTarget;
  * served by `generic`: they keep their provisioning row, but are not separate
  * runtime classes.
  */
-export type RuntimeId = "pi" | "opencode" | "codex" | "claude" | "qwen" | "kimi" | "generic";
+export type RuntimeId = "pi" | "opencode" | "codex" | "claude" | "qwen" | "kimi" | "generic" | "native";
+
+/**
+ * The one runtime that is **not** a provisioning target (ADR-77).
+ *
+ * `native` is huginn's own agent loop: it has no CLI, no MCP config file and no
+ * vendor, so `huginn setup` has nothing to write for it. It is selectable because
+ * it is a runtime, which is why it lives in {@link RUNTIME_IDS} and not in
+ * `AGENT_TARGETS`.
+ */
+export const NATIVE_RUNTIME_ID = "native" as const;
+
+/** True for a runtime id whose driver owns its loop in process. */
+export function isNativeRuntime(id: string): id is typeof NATIVE_RUNTIME_ID {
+  return id === NATIVE_RUNTIME_ID;
+}
+
+/**
+ * What a user may select with `--agent` or persist in `agent`.
+ *
+ * A **provisioning target** (thirteen: where Muninn gets registered) plus the one
+ * runtime that has nothing to provision, because huginn owns it. Keeping the two
+ * unions distinct is what lets `huginn setup` keep meaning "write MCP config"
+ * while `--agent native` means "run your own loop".
+ */
+export type RuntimeSelection = AgentTarget | typeof NATIVE_RUNTIME_ID;
+
+/** Every selectable value, in the order the help and the error messages list them. */
+export function runtimeSelectionList(): RuntimeSelection[] {
+  return [NATIVE_RUNTIME_ID, ...AGENT_TARGETS];
+}
 
 /** Every runtime, in the order `huginn runtime list` shows them. */
 export const RUNTIME_IDS: readonly RuntimeId[] = [
+  "native",
   "pi",
   "codex",
   "claude",

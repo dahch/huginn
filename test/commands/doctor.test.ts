@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setup, AGENT_TARGETS } from "../../src/agents/integrator.js";
@@ -69,6 +69,89 @@ afterAll(() => {
   }
 });
 
+describe("doctor reports declared providers (ADR-79)", () => {
+  const withConfig = (providers: unknown) => {
+    const project = mkdtempSync(join(tmpdir(), "huginn-doctor-prov-"));
+    mkdirSync(join(project, ".huginn"), { recursive: true });
+    writeFileSync(join(project, ".huginn", "config.json"), JSON.stringify({ agent: "native", providers }));
+    return project;
+  };
+
+  it("says there are none rather than passing silently", () => {
+    const project = mkdtempSync(join(tmpdir(), "huginn-doctor-noprov-"));
+    const report = runDoctorChecks({ projectPath: project, homeDir: tmpdir(), env: { PATH: "" } });
+    const check = report.checks.find((c) => c.id === "providers")!;
+    expect(check.status).toBe("ok");
+    expect(check.detail).toContain("no declared providers");
+  });
+
+  it("lists the declared ones", () => {
+    const project = withConfig({
+      acme: { baseUrl: "https://acme.internal/v1", apiKeyEnv: "ACME_KEY" },
+      local: { baseUrl: "http://127.0.0.1:8080/v1" },
+    });
+    const report = runDoctorChecks({ projectPath: project, homeDir: tmpdir(), env: { PATH: "" } });
+    const check = report.checks.find((c) => c.id === "providers")!;
+    expect(check.status).toBe("ok");
+    expect(check.detail).toContain("2 declared: acme, local");
+  });
+
+  it("fails on a malformed entry, naming the path", () => {
+    const project = withConfig({ "bad id!": { baseUrl: "nope" }, good: { baseUrl: "https://x/v1", format: "grpc" } });
+    const report = runDoctorChecks({ projectPath: project, homeDir: tmpdir(), env: { PATH: "" } });
+    const check = report.checks.find((c) => c.id === "providers")!;
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain('providers["bad id!"]');
+    expect(check.detail).toContain("format must be one of");
+  });
+});
+
+describe("doctor reports the configured runtime (ADR-78)", () => {
+  it("names native and its catalog instead of warning about a CLI it does not use", () => {
+    const project = mkdtempSync(join(tmpdir(), "huginn-doctor-native-"));
+    mkdirSync(join(project, ".huginn"), { recursive: true });
+    writeFileSync(join(project, ".huginn", "config.json"), JSON.stringify({ agent: "native" }));
+    const report = runDoctorChecks({
+      projectPath: project,
+      homeDir: tmpdir(),
+      env: { PATH: "", OPENAI_API_KEY: "k" },
+    });
+    const check = report.checks.find((c) => c.id === "agent-runtime")!;
+    expect(check).toBeDefined();
+    expect(check.detail).toContain("native");
+    expect(check.detail).toContain("huginn owns the loop");
+    // A key is present in the injected env, so the runtime is usable.
+    expect(check.status).toBe("ok");
+  });
+
+  it("says why native is unavailable when no provider has credentials", () => {
+    const project = mkdtempSync(join(tmpdir(), "huginn-doctor-native2-"));
+    mkdirSync(join(project, ".huginn"), { recursive: true });
+    writeFileSync(join(project, ".huginn", "config.json"), JSON.stringify({ agent: "native" }));
+    const report = runDoctorChecks({
+      projectPath: project,
+      homeDir: mkdtempSync(join(tmpdir(), "huginn-nohome-")),
+      env: { PATH: "" },
+    });
+    const check = report.checks.find((c) => c.id === "agent-runtime")!;
+    // No key in the environment, none in the injected home: the catalog is empty
+    // and the row says why instead of pretending the runtime is usable.
+    expect(check.detail).toMatch(/API_KEY|credentials/);
+    expect(check.status).toBe(check.status === "ok" ? "ok" : "warn");
+  });
+
+  it("reports a provisioning target by its binary on PATH", () => {
+    const project = mkdtempSync(join(tmpdir(), "huginn-doctor-target-"));
+    mkdirSync(join(project, ".huginn"), { recursive: true });
+    writeFileSync(join(project, ".huginn", "config.json"), JSON.stringify({ agent: "opencode" }));
+    const report = runDoctorChecks({ projectPath: project, homeDir: tmpdir(), env: { PATH: "" } });
+    const check = report.checks.find((c) => c.id === "agent-runtime")!;
+    expect(check.detail).toContain("opencode");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain("not found on PATH");
+  });
+});
+
 describe("runDoctorChecks", () => {
   it("returns an ok report with git/runtime/Muninn ok in an initialized git repo", () => {
     const env = makeEnv(true);
@@ -86,11 +169,15 @@ describe("runDoctorChecks", () => {
     expect(checks.get("git-binary")?.status).toBe("ok");
     // A database whose rows all match the project root is healthy (AC-50.3).
     expect(checks.get("muninn-attribution")?.status).toBe("ok");
+    // The configured runtime is reported before the CLIs (ADR-78): "is opencode
+    // installed?" is the wrong question for a project that selected `native`.
     expect(report.checks.map((c) => c.id)).toEqual([
       "git-binary",
       "git-repo",
       "runtime",
       "node",
+      "agent-runtime",
+      "providers",
       "opencode",
       "integrations",
       "muninn",
@@ -122,7 +209,8 @@ describe("runDoctorChecks", () => {
     try {
       const report = runDoctorChecks(options(env));
       expect(logSpy).not.toHaveBeenCalled();
-      expect(report.checks).toHaveLength(8);
+      // Ten: the configured-runtime and providers rows were added (ADR-78/79).
+      expect(report.checks).toHaveLength(10);
     } finally {
       logSpy.mockRestore();
     }

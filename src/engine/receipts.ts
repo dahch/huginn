@@ -40,10 +40,11 @@ export interface IterationReceipt {
   treeHash?: string;
   /**
    * Schema version. 1 (implicit, no field) listed only verdicts; 2 adds the
-   * evidence lanes and the claims the receipt cannot prove. Readers must keep
-   * accepting 1: a receipt is an archive, not a cache.
+   * evidence lanes and the claims the receipt cannot prove; 3 adds the agent's
+   * own tool ledger. Readers must keep accepting 1 and 2: a receipt is an archive,
+   * not a cache.
    */
-  version?: 2;
+  version?: 2 | 3;
   /** `strict-tdd` only: the tree before `EXECUTE`, so test-first is provable. */
   preExecuteTree?: string;
   verdicts: Array<{ phase: PhaseName; verdict?: Verdict }>;
@@ -64,7 +65,81 @@ export interface IterationReceipt {
    * active driver cannot report them (v2). Never omitted.
    */
   usage: ReceiptUsage | "unavailable";
+  /**
+   * What the agent actually did, when the runtime could report it (v3).
+   *
+   * A guest runtime reports phases and, at best, token totals; a runtime huginn
+   * owns reports every tool call and every policy decision, which is the
+   * difference between "the phase ran" and "the agent ran these commands". The
+   * block is absent — not empty — when the runtime cannot produce it, so a reader
+   * can tell "no calls" from "no ledger".
+   */
+  tools?: ReceiptTools;
   createdAt: string;
+}
+
+/**
+ * One tool call as recorded in the receipt.
+ *
+ * `detail` is a bounded summary (a workspace-relative path, or a command line),
+ * never the tool's arguments verbatim: a receipt is committed evidence and must
+ * not carry a secret that a model happened to read.
+ */
+export interface ReceiptToolCall {
+  readonly tool: string;
+  readonly detail: string;
+  readonly outcome: "ok" | "error" | "denied";
+  readonly phase?: PhaseName;
+  readonly durationMs?: number;
+  /** The policy rule that refused the call, when `outcome` is `denied`. */
+  readonly rule?: string;
+}
+
+/** The tool ledger and the policy it was judged against (v3). */
+export interface ReceiptTools {
+  /** Absolute workspace the calls were confined to. */
+  readonly workspaceRoot: string;
+  /** Policy rule names in force, so a reader sees what was *not* allowed. */
+  readonly rules: readonly string[];
+  readonly calls: readonly ReceiptToolCall[];
+  /** Counts by outcome, so a reader does not have to walk the list. */
+  readonly counts: { ok: number; error: number; denied: number };
+}
+
+/**
+ * Turn a runtime's tool ledger into the receipt block.
+ *
+ * `workspaceRoot` is passed separately because the receipt is written *before*
+ * promotion: the paths in `detail` belong to the sandbox worktree that the commit
+ * then carries into the project, so the receipt names the root they were relative
+ * to instead of pretending they were always project paths.
+ */
+export function buildReceiptTools(
+  entries: ReadonlyArray<{ call: { name: string; detail: string; outcome: "ok" | "error" | "denied"; rule?: string; durationMs?: number }; phase: PhaseName }>,
+  workspaceRoot: string,
+  rules: readonly string[] = [],
+): ReceiptTools {
+  const counts = { ok: 0, error: 0, denied: 0 };
+  const calls: ReceiptToolCall[] = [];
+  for (const entry of entries) {
+    counts[entry.call.outcome] += 1;
+    calls.push({
+      tool: entry.call.name,
+      // The detail is already bounded by the tool layer; strip an absolute
+      // workspace prefix so a receipt does not leak the machine's temp paths.
+      detail: entry.call.detail.split(workspaceRoot + "/").join(""),
+      outcome: entry.call.outcome,
+      phase: entry.phase,
+      ...(entry.call.durationMs !== undefined ? { durationMs: entry.call.durationMs } : {}),
+      ...(entry.call.rule !== undefined ? { rule: entry.call.rule } : {}),
+    });
+  }
+  return {
+    workspaceRoot,
+    rules: [...rules],
+    calls,
+    counts,
+  };
 }
 
 /** Byte cap for each of the two git captures the tree signature is built from. */
@@ -274,13 +349,15 @@ export function buildIterationReceipt(opts: {
   preExecuteTree?: string;
   /** Tokens the driver reported for this iteration; omitted means it could not. */
   usage?: ReceiptUsage;
+  /** The agent's tool ledger, when the runtime can report one. */
+  tools?: ReceiptTools;
 }): IterationReceipt | undefined {
   const spec = profileSpec(opts.profile);
   if (spec.evidence === "none") return undefined;
   const head = headCommit(opts.projectPath) ?? undefined;
   const lanes = partitionPhases(opts.verdicts);
   return {
-    version: 2,
+    version: opts.tools ? 3 : 2,
     profile: spec.id,
     evidence: spec.evidence,
     iteration: opts.iteration,
@@ -291,9 +368,12 @@ export function buildIterationReceipt(opts: {
     ...(spec.evidence === "snapshot" ? { preExecuteTree: opts.preExecuteTree } : {}),
     verdicts: opts.verdicts,
     lanes,
-    unproven: unprovenClaims(opts.verdicts.map((entry) => entry.phase)),
+    unproven: unprovenClaims(opts.verdicts.map((entry) => entry.phase), {
+      ...(opts.tools ? { toolLedger: true } : {}),
+    }),
     // A receipt never lies by omission: no measurement is stated as such.
     usage: opts.usage ?? "unavailable",
+    ...(opts.tools ? { tools: opts.tools } : {}),
     createdAt: new Date().toISOString(),
   };
 }

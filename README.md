@@ -30,9 +30,18 @@ written down and enforced by a program. If you want the reasoning before the man
 - **Recoverable by construction.** State lives on disk (`.harness/state.json`, `.huginn/receipts/`), so
   `huginn run` resumes the step it was on inside the worktree it kept, and a failed integration keeps its
   branch for `huginn promote --retry`.
-- **One cycle, every agent.** Six SDK-backed runtimes (opencode, Claude Code, Codex, Pi, Qwen, Kimi) and the
-  CLI-only targets behind one port; huginn composes the step prompts itself, so there are no subagents or
-  slash commands to install and a global install behaves like a source checkout.
+- **One cycle, and a loop of its own.** `--agent native` runs the phase on huginn's own in-process agent loop
+  (ADR-77), where the tool policy refuses a write outside the worktree *before* it happens and the receipt
+  records every call. Six SDK-backed guest runtimes (opencode, Claude Code, Codex, Pi, Qwen, Kimi) plus the
+  CLI-only targets stay behind the same port, for anyone whose subscription is flat-rate; huginn composes the
+  step prompts itself, so there are no subagents or slash commands to install and a global install behaves
+  like a source checkout.
+
+**The native loop is not the default yet, on purpose.** It is faster to give up control than to earn it: the
+hosted agents carry model-specific prompt and tool tuning this loop does not reproduce, so `native` stays an
+opt-in until it beats them on the 59-cell bank. Its containment is also exact about its limits — the tool
+layer refuses what escapes the worktree, and the receipt says so, while a write through `run_command` is still
+the shell's business. [RUNTIMES.md](RUNTIMES.md) states both halves.
 
 **What it costs — measured, not asserted.** On a 59-cell bench against a direct agent prompt on the same
 tasks, huginn solved **42/42** where the plain agent solved **36/42**, and carried **4/4** of the spec's latent
@@ -83,8 +92,10 @@ hoping. Five steps, one receipt, and no configuration file to learn.
 # 1 — install (the runtime is Bun >= 1; the package ships one bundle)
 npm install -g @dahch/huginn
 
-# 2 — one agent CLI on $PATH; opencode is the default runtime
+# 2 — an agent CLI on $PATH (opencode is the default runtime)…
 npm install -g opencode-ai
+# …or none at all: `--agent native` runs on a provider credential instead
+#   export ANTHROPIC_API_KEY=…   # or OPENAI_API_KEY / DEEPSEEK_API_KEY / OLLAMA_BASE_URL
 
 # 3 — in your repository: choose the agent and models, register the Muninn MCP server
 cd ~/src/my-app
@@ -126,19 +137,23 @@ the thinker, draft, approve the diff in `git diff`, then build — in one dashbo
 picks a session up after a restart, and a bare `huginn "add discount codes"` opens that console directly.
 
 You do not need the rest of this file to try it. When you want the details — the gate rules, the sandbox, what
-resuming costs, which of the thirteen agents can run the cycle — keep reading from
+resuming costs, which of the thirteen agents can run the cycle (or how to run it with none of
+them) — keep reading from
 [Why the gates](#why-the-gates); nothing above is a prerequisite.
 
 ## Status
 
 > ### 3.0.0 — the stable release
 >
-> Huginn executes cycles through **six SDK-backed runtimes** — `pi` and `codex` run their SDK
-> in-process or over their app-server, `claude` uses its agent SDK (optional, external, and the only
-> non-OSS one), `qwen` bundles its CLI inside the SDK, `kimi` speaks its wire protocol, `opencode`
-> keeps its daemon — instead of driving thirteen agent CLIs. Every other
-> target is **provisioning only**: the `generic` bridge can still run a CLI, but it is deprecated and
-> promises nothing. [RUNTIMES.md](RUNTIMES.md) is the per-agent truth. The memory engine lives in
+> Huginn executes cycles through **seven runtimes**, and one of them is its own. `--agent native`
+> runs the phase on huginn's in-process loop over `@strands-agents/sdk` (ADR-77), where the tool
+> policy refuses a write outside the worktree before it happens, memory is a hook instead of an MCP
+> server to install per agent, and the receipt records every tool call. The six **guest** runtimes
+> stay: `pi` and `codex` in-process or over their app-server, `claude` on its agent SDK (optional,
+> external, and the only non-OSS one), `qwen` with its CLI bundled inside the SDK, `kimi` over its
+> wire protocol, `opencode` keeping its daemon. Every other target is **provisioning only**: the
+> `generic` bridge can still run a CLI, but it is deprecated and promises nothing.
+> [RUNTIMES.md](RUNTIMES.md) is the per-runtime truth. The memory engine lives in
 > [dahch/muninn](https://github.com/dahch/muninn).
 >
 > A runtime only advertises what it can deliver — `huginn runtime list` prints the contract. 3.0.0 is
@@ -228,9 +243,15 @@ The claim is deliberately narrow: the process leaves evidence, and the evidence 
 ## Requirements
 
 - [Bun](https://bun.sh) >= 1.0 (runtime)
-- An AI coding agent CLI on `$PATH`. Huginn has **13 provisioning targets** but **6 runtimes**:
-  - dedicated drivers: [opencode](https://opencode.ai) (default; the only one with server-side
-    session history and incremental output), [Claude Code](https://claude.ai/code) (`claude`),
+- **A provider credential, or an AI coding agent CLI on `$PATH`.** Huginn has **13 provisioning
+  targets** but **7 runtimes**; one of them needs no CLI at all:
+  - **`native`** (huginn's own loop, ADR-77): the SDK runs in process and the provider is whatever
+    you configure — `anthropic`, `openai`, `google`, `bedrock`, `deepseek`, `commandcode`, `ollama`,
+    or any OpenAI-compatible endpoint you declare under `providers` in `.huginn/config.json`
+    (ADR-79). It has no CLI to install and reads Muninn in process, so no MCP entry is needed.
+  - **guest drivers**: [opencode](https://opencode.ai) (the default when nothing is configured; the
+    only guest with server-side session history and incremental output),
+    [Claude Code](https://claude.ai/code) (`claude`),
     [OpenAI Codex](https://github.com/openai/codex) (`codex`), Pi (`pi`), Qwen Code (`qwen`)
     and Kimi Code (`kimi`). opencode, claude, qwen and kimi answer `--permissions ask|deny`
     through their SDK's own channel; codex fixes a policy at thread start (`gate`) and pi has none;
@@ -241,8 +262,9 @@ The claim is deliberately narrow: the process leaves evidence, and the evidence 
   work tree is initialized in place by `run`/`plan`/`live` unless `--no-git-init` is passed.
 
 > **Runtimes vs provisioning targets.** `huginn runtime list` shows what can execute the cycle:
-> the four SDK-backed runtimes. `huginn setup`/`init`/`doctor` still know all 13 targets and register
-> Muninn for each. A target without a dedicated driver is only a provisioning target; the deprecated
+> `native` plus the six guest runtimes. `huginn setup`/`init`/`doctor` still know all 13 targets and
+> register Muninn for each; `native` is not one of them, because it reads Muninn through an
+> in-process hook and has no config file to provision. A target without a dedicated driver is only a provisioning target; the deprecated
 > `generic` bridge can still run one, but it declares nothing beyond interrupt and is no longer a
 > persisted `agent` choice (an old config warns and falls back to auto-detection, while
 > `--agent <target>` keeps working). [RUNTIMES.md](RUNTIMES.md) lists what is supported, what is

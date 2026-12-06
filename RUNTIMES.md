@@ -11,7 +11,12 @@ and conflating them is how a target without a driver came to look supported.
 
 ## The rule
 
-Only agents with a **real SDK** are kept as runtimes. A CLI wrapped in a
+**One runtime is huginn's own.** `native` owns the loop in process (ADR-77), so its
+tool policy, its context retrieval and its per-call receipt ledger are huginn's
+code rather than a promise a vendor makes. Every other runtime is a **guest**: it
+executes the cycle, and huginn records what it could learn about it.
+
+Only agents with a **real SDK** are kept as guest runtimes. A CLI wrapped in a
 subprocess is not a runtime: it cannot report events, cannot answer a
 permission, cannot resume, and every capability is a guess. The `generic` bridge
 still exists for the seven CLI-only targets and is **deprecated**: it runs, but it
@@ -19,8 +24,9 @@ promises nothing beyond "a prompt went in and text came out".
 
 ## Supported runtimes
 
-| Runtime | SDK | Declared capabilities | Verified here (2026-11-14) |
+| Runtime | SDK | Declared capabilities | Verified here |
 |---|---|---|---|
+| `native` | `@strands-agents/sdk` 1.28.0, in-process | in-process, streaming, interactive permissions, structured output, usage, interrupt, catalog:static (populated by discovery) | **verified end to end on 2026-12-06 through the real CLI**, with `commandcode/deepseek/deepseek-v4.1-flash`: `huginn run --agent native --profile lite` solved an increment in 50.6 s — EXECUTE with 9 tool calls, `bun test` green in VERIFY, deterministic commit, receipt v3 (`usage` 22,255 in / 867 out, `tools.counts {ok: 9}`). A `VALIDATE_STEP` phase over the same model returned `blocked` in the schema with verified findings, after reading the source and running the module. The policy refused writes to `/tmp/…` a model chose (`path-outside-workspace`), and one gap in it was found *by* this run and fixed: the protected-path check matched the absolute prefix, so a project living under `.harness/` refused every write. Also run against Ollama (`ollama/lfm3:homelab`) and, since ADR-79, against a local OpenAI-compatible server that served `context_length: 131072` and received the configured bearer key. Conformance 12/12, 195 focused unit cases across policy, tools, fs, verdict, provider config, selection, receipt and driver. **Not verified**: Anthropic/OpenAI/Google/Bedrock credentials, and the model-quality bank — see "Not measured yet" |
 | `pi` | `@earendil-works/pi-coding-agent` 1.5.2, in-process | history, interrupt, dynamic catalog, MCP listing | **one turn works with an explicit model** (`commandcode/deepseek/deepseek-v4.1-flash` → `pong`). The SDK does **not** enumerate the providers declared in `~/.pi/agent/models.json`, so the catalog is empty and availability carries a note instead of a refusal |
 | `codex` | `@openai/codex-sdk` 0.169.0 | history, **permissions: gate** | **one turn works out of the box** (`pong` in 4.1 s). No abort, no streaming, no approvals, no catalog |
 | `qwen` | `@qwen-code/sdk` 0.1.33 (bundles its CLI) | history, interrupt, interactive permissions | **driver verified by contract + conformance, provider not verified here.** The SDK loads, but a real turn returns `401 Invalid 'Authorization' header or token` on this machine: there are no Qwen credentials configured. That message now reaches the caller verbatim instead of collapsing into "qwen failed" |
@@ -53,6 +59,157 @@ also maps those frames into the console sink, so streaming is real on v2.
 Still open on this runtime: permissions and questions were not exercised against
 v2 (the response helper still uses the SDK's path), and a v1 server keeps the
 blocking prompt through the same code with no password.
+
+## The guest runtimes
+
+Everything below applies to a runtime that is **not** `native`. The difference is
+not cosmetic: a guest keeps its own conversation, its own tools and its own
+permission surface, so `filesystemIsolation` is `worktree` (pointed, not
+contained) and the receipt carries no tool ledger.
+
+| Guest | What huginn can promise about it |
+|---|---|
+| `opencode`, `pi`, `claude`, `codex`, `qwen`, `kimi` | the SDK-backed drivers; see the table above |
+| `generic` | deprecated CLI bridge for the seven CLI-only provisioning targets |
+
+## Selecting the native runtime
+
+`native` is selectable **everywhere** a runtime can be (ADR-78): `--agent native` on `run`, `live`,
+`init` and `config set`; `/agent native` in the console; and the live picker, which lists it first.
+A machine with credentials but no agent CLI can use huginn on that alone — which is the practical
+difference between "a runtime exists" and "a runtime is supported".
+
+```sh
+huginn config set --agent native          # persist it for the project
+huginn live --agent native                # or for one session
+/agent native                             # or switch inside the running console
+```
+
+What `huginn setup` does **not** do for it: write an MCP entry. The native runtime reads Muninn
+through an in-process hook, so there is no config file to provision and none for `homeGuard` to
+watch.
+
+## Using the native runtime
+
+```sh
+# credential for whatever provider you point it at
+export ANTHROPIC_API_KEY=…        # or OPENAI_API_KEY / DEEPSEEK_API_KEY / GOOGLE_API_KEY
+export OLLAMA_BASE_URL=http://127.0.0.1:11434/v1   # a local server needs no key
+
+huginn runtime list --check       # `native` answers available when a provider is usable
+huginn run --agent native --executor ollama/qwen3-coder --profile lite
+```
+
+### Configuring a provider
+
+The native runtime ships no provider of its own, so the provider table is data. Built-in presets
+cover `anthropic`, `openai`, `google`, `bedrock`, `deepseek`, `commandcode` and `ollama`; anything
+else is one entry in `.huginn/config.json` (or `~/.huginn/config.json`), OpenAI wire format by
+default:
+
+```json
+{
+  "agent": "native",
+  "thinker": "acme/acme-large",
+  "executor": "acme/acme-large",
+  "providers": {
+    "acme": {
+      "baseUrl": "https://gateway.internal/v1",
+      "format": "openai",
+      "apiKeyEnv": "ACME_KEY"
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `baseUrl` | required; `https` or `http`; no `/models` suffix |
+| `format` | `openai` (default), `anthropic`, `google`, `bedrock` |
+| `apiKeyEnv` | the variable that carries the key — the recommended shape |
+| `apiKey` | inline key, for a throwaway local gateway; prefer `apiKeyEnv` |
+| `label` | what `runtime list` and the picker show |
+| `models` | ids to offer when discovery is off or did not list them |
+| `discoverModels` | `false` disables `GET /models` for this provider |
+| `contextWindow` | a window to assume for its models when it reports none |
+| `contextWindowByModel` | per-model windows, overriding `contextWindow` |
+
+**Discovery is the default.** For every provider that can answer (keyless, or with a key present)
+huginn asks `GET {baseUrl}/models` with the configured key and takes its answer as the catalog,
+including the context window in every spelling a gateway is known to send (`context_length`,
+`max_model_len`, `max_input_tokens`, `top_provider.context_length`, …). The resolved window is
+passed to the model, so the picker, `doctor` and the loop agree on it. A model whose provider says
+nothing uses `contextWindowByModel[<id>]` when it is declared, else the provider-wide
+`contextWindow`; with neither it reports **no** window rather than a guess.
+
+`huginn doctor` validates the block and names the failing path (`providers["gw"].baseUrl is
+required`); a provider that was never declared fails a run with the declaration shape in the
+message.
+
+`commandcode` also
+reads a key `pi` already stored, so a signed-in machine needs no export:
+
+```sh
+huginn run --agent native --executor commandcode/deepseek/deepseek-v4.1-flash --profile lite
+```
+
+The environment-only escape hatch survives for a setup that predates the config key:
+
+```sh
+export HUGINN_NATIVE_PROVIDERS=mygateway
+export MYGATEWAY_BASE_URL=https://gateway.internal/v1
+export MYGATEWAY_API_KEY=…
+huginn run --agent native --executor mygateway/some-model
+```
+
+### The policy the native runtime enforces
+
+`.huginn/policy.json` (optional) adds rules; the built-in ones always apply:
+
+```json
+{
+  "denyCommands": ["npm publish"],
+  "denySubstrings": ["--to prod"],
+  "maxToolCallsPerPhase": 40
+}
+```
+
+| Rule | What it refuses |
+|---|---|
+| workspace containment | any read or write whose path escapes the worktree, including through a planted symlink |
+| read-only phase | `write_file`/`edit_file` during `SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW` |
+| protected paths | `.git/hooks/`, `.git/config`, `.harness/` and `.huginn/state.json` — huginn's own, never the phase's |
+| command denylist | privilege escalation, recursive deletes outside the workspace, `curl … \| sh`, `git push`, `git reset --hard`/`clean -f`/`checkout -- .`, `chmod 777` |
+| tool budget | more than `maxToolCallsPerPhase` calls in one phase |
+| permissions | `--permissions ask` asks before a write or a command; `deny` refuses without asking |
+
+A malformed policy file stops the runtime with the parse error instead of running
+with fewer rules than were written.
+
+The agent's whole surface is six tools — `read_file`, `write_file`, `edit_file`,
+`list_dir`, `search_files`, `run_command` — and every one of them goes through that policy before
+it touches anything. Reads and listings are bounded (256 KiB / 2 000 lines / 400 entries, build
+directories are never walked); `run_command` reuses the same hardened runner as `VERIFY` (64 KiB
+capture, process-group kill on timeout, signal-vs-exit distinction) with a 15-minute ceiling.
+
+### What the receipt proves, and what it does not
+
+A native run writes `version: 3`, which adds `tools: { workspaceRoot, rules,
+calls[], counts }`. `huginn report` prints it as a third lane and sorts denials
+first. The block is **absent** for a guest run — "no calls" and "no ledger" are
+different facts and the receipt never conflates them.
+
+Still not proven by any receipt: that the model's *reasoning* was sound, that a
+command a guest ran was what it reported, or that a write through `run_command`
+(e.g. `echo x > /tmp/y`) stayed inside the workspace. Containment covers the tool
+layer, not the shell.
+
+### Not measured yet
+
+The native runtime has **not** been run through the 59-cell bank in
+`docs/DECISION-2026-11.md`, and no paid provider has been exercised. Until it is,
+`native` is available and documented but not the default: `opencode` remains the
+fallback when nothing is configured, exactly as before ADR-77.
 
 ### What the columns mean
 

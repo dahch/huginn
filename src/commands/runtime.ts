@@ -11,6 +11,7 @@ import { RUNTIME_IDS, type RuntimeId } from "../agents/integrator.js";
  * cycle, and with which capabilities?".
  */
 const RUNTIMES: Array<{ id: RuntimeId; kind: string }> = [
+  { id: "native", kind: "owned loop (in-process)" },
   { id: "pi", kind: "native (in-process)" },
   { id: "codex", kind: "native (SDK)" },
   { id: "claude", kind: "native (SDK, optional)" },
@@ -102,8 +103,9 @@ export async function handleRuntimeCommand(
   console.log(
     chalk.dim(
       "\n  A capability that is not listed is not claimed: no surface waits for events a runtime cannot emit.\n" +
-        "  \`generic\` runs every CLI-only provisioning target (agy, commandcode, devin, kimi, mcode,\n" +
-        "  mimo, omp, cursor); \`huginn setup\` still provisions all 13 targets.\n",
+        "  \`native\` is huginn's own loop (ADR-77): the tool policy and the receipt are enforced in process.\n" +
+        "  Every other runtime is a guest: \`generic\` runs the CLI-only provisioning targets (agy,\n" +
+        "  commandcode, devin, kimi, mcode, mimo, omp, cursor); \`huginn setup\` still provisions all 13.\n",
     ),
   );
 }

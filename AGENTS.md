@@ -242,8 +242,10 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
 ## 5. Runtime requirements
 
 1. **Bun** (the bin is `#!/usr/bin/env bun`; the bundle is Bun-target).
-2. **An agent CLI on `$PATH`** — huginn has 13 **provisioning targets** but only six supported
-   **runtimes** (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`); `generic` still exists as a deprecated bridge
+2. **An agent CLI on `$PATH` — or none at all, with `--agent native`.** huginn has 13 **provisioning
+   targets** and seven **runtimes**: `native` (huginn's own loop, ADR-77, needs a provider credential
+   rather than a CLI) plus the six guest runtimes (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`).
+   `generic` still exists as a deprecated bridge
    for the seven CLI-only targets and is not part of the support contract
    ([RUNTIMES.md](RUNTIMES.md)). `opencode` is the default; `opencode`, `claude`, `qwen` and `kimi` answer
    `--permissions ask|deny` through their own channel; `codex` is a `gate` (a policy fixed at
@@ -267,10 +269,43 @@ The `--thinker` / `--executor` split is enforced in `src/engine/phases.ts` + `sr
 
 ### The runtime port
 
-> **The support contract lives in [RUNTIMES.md](RUNTIMES.md).** Only the six SDK-backed runtimes
-> (`pi`, `codex`, `claude`, `opencode`, `qwen`, `kimi`) execute cycles; the `generic` bridge is deprecated and
-> promises nothing. A capability table is a claim, so `scripts/probe-runtimes.ts --prompt` reproduces
-> the per-agent evidence (and `huginn runtime list --check` prints the declarations).
+> **The support contract lives in [RUNTIMES.md](RUNTIMES.md).** Seven runtimes execute cycles:
+> `native` (huginn's own loop, ADR-77) plus the six guests (`pi`, `codex`, `claude`, `opencode`,
+> `qwen`, `kimi`); the `generic` bridge is deprecated and promises nothing. A capability table is a
+> claim, so `scripts/probe-runtimes.ts --prompt` reproduces the per-runtime evidence (and
+> `huginn runtime list --check` prints the declarations).
+
+**`native` is the one runtime huginn owns (ADR-77).** It is not a provisioning target — there is no CLI to
+install and no MCP file to write — so it lives in `RUNTIME_IDS` and in `RuntimeSelection` (the union a user
+may name in `--agent` or persist in `agent`), never in `AGENT_TARGETS`. Its loop runs
+`@strands-agents/sdk` in process; `src/engine/policy.ts` decides every tool call before it executes
+(workspace containment through `realpathSync`, read-only phases, a command denylist, protected paths, a
+per-phase budget), `src/engine/agent/native/tools.ts` is the only door to the filesystem and the shell, and
+`src/engine/agent/native/fs.ts` bounds what a tool may return. Gate phases get a `zod` schema
+(`src/engine/verdict.ts`), so their verdict is a validated field; the prose parsers in `gate.ts` remain the
+guest fallback and must never be loosened. The driver reports `toolLedger()`/`toolPolicy()`, which the engine
+collects per phase into `IterationReceipt.version: 3` (`tools` block); **absent** means "no ledger", never
+"no calls". `.huginn/policy.json` adds rules and a budget, and a malformed one makes the runtime refuse to
+start. It is **not the default**: it must win the 59-cell bank before it replaces the guests
+([RUNTIMES.md](RUNTIMES.md), "Not measured yet").
+
+**One list of runnable things (ADR-78).** `AgentTarget` is a *provisioning* destination, so it is not
+the answer to "what can execute a cycle": that is `RuntimeSelection` (`native` plus the thirteen
+targets), and `src/engine/agent/selection.ts` is the only place that enumerates or probes it
+(`selectableRuntimes`, `isRuntimeSelection`, `runtimeLabel`, `probeSelectableRuntimes`). Every
+surface — `run`, `live`, `init`, `config set`, `/agent`, the picker, `switchRuntime` — calls it. A
+surface that validates a runtime against `AGENT_TARGETS` is a defect: that is exactly how
+`/agent native` came to answer "unknown agent target" while the engine could already run it.
+
+**Providers are data (ADR-79).** The native runtime ships no provider, so the table lives in
+`.huginn/config.json` under `providers` (project wins over user) and in
+`src/engine/agent/native/provider.ts`, which is the only module allowed to answer "which models can
+this build construct": `allProviders`, `discoverableProviders`, `discoveredModels`,
+`nativeCatalog`, `providerConfigProblems`. Discovery (`GET {baseUrl}/models`) is the default and the
+context window it reports reaches the SDK as `contextWindowLimit`, so the window the picker shows
+and the window the loop uses are one value. A configured provider is never dropped silently: a
+malformed entry is a `doctor` failure naming its path, and a reference to an undeclared provider
+fails with the declaration shape in the message.
 
 `src/engine/agent/port.ts` is the driver-neutral contract the cycle is moving onto: a `RuntimeId`
 (defined in `src/agents/integrator.ts` next to the provisioning targets), a `RuntimeCapabilities`
@@ -279,13 +314,14 @@ record, `isAvailable()`, `listModels()`, `resolveModel()` and `createSession()` 
 `interrupt()`, idempotent `close()`).
 
 M4b split the two concepts. `ProvisioningTarget` (`AgentTarget`) is where `setup`/`doctor`
-register Muninn — 13 values, unchanged. `RuntimeId` is what executes the cycle — seven values
-(`pi`, `opencode`, `codex`, `claude`, `qwen`, `kimi`, `generic`), mapped by `runtimeIdForTarget()`. The engines no
+register Muninn — 13 values, unchanged. `RuntimeId` is what executes the cycle — eight values
+(`native`, `pi`, `opencode`, `codex`, `claude`, `qwen`, `kimi`, `generic`); the seven guest values are mapped
+by `runtimeIdForTarget()`, and `native` has no target to map because huginn owns it. The engines no
 longer touch `IAgentRuntime`; that interface survives as the CLI-shaped adapter contract behind
 `getAgentRuntime` and as the input `asRuntimePort` bridges.
 
-`getRuntimePort()` returns the native driver for `pi`, `codex`, `claude`, `qwen`, `kimi` and
-`opencode`, or a bridged configured generic adapter for every other target.
+`getRuntimePort()` returns huginn's own driver for `native`, the SDK driver for `pi`, `codex`, `claude`,
+`qwen`, `kimi` and `opencode`, or a bridged configured generic adapter for every other target.
 `getGenericRuntimePort()` is the `generic` catalog entry used by `huginn runtime list` (it probes
 whether any generic-target CLI is installed; `createSession` there says it needs a concrete target).
 `pi` is the first driver implemented natively (`drivers/pi-sdk.ts`): it runs `createAgentSession()`
@@ -774,25 +810,20 @@ driver uses pi's `DefaultResourceLoader`, so pi's MCP servers, skills (`~/.agent
 `.pi/skills`, `~/.pi/agent/skills`) and `AGENTS.md` are available to the phase prompt, and every
 subprocess CLI loads its own resources the same way it does outside huginn.
 
-<!-- CODEGRAPH_START -->
-## CodeGraph
-
-In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
-
-- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
-- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
-
-If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
-<!-- CODEGRAPH_END -->
-
 <!-- muninn:rules:start -->
 ## Muninn project memory
 
-- Call `muninn_bootstrap` once at the start of a session to load the project brief.
-- Before designing a change, use `muninn_search` and `muninn_inspect_symbol` to check prior decisions and the relevant code.
+- Call `muninn_bootstrap` once at the start of a session to load the project brief. It includes
+  the active decisions and where the last session stopped.
+- Before designing a change, use `muninn_search`, `muninn_explore` and `muninn_graph` instead of
+  reading the repository. `muninn_explore` returns the relevant source, callers and callees.
 - When a session settles something the project should remember — a convention, a tradeoff, a
   discovered constraint, or a bug that took real work — record it with `muninn_save` before you
   finish. Use a `topicKey` for anything a later decision could replace, so the newer one supersedes
   it instead of contradicting it.
+- Before finishing, call `muninn_handoff` with the goal, the current state, the next steps and any
+  open questions. This is required: it is what lets a new session in another agent start without
+  re-reading the project.
+- If the code index is empty or stale, call `muninn_project` with action `index`.
 - Before completing code, use `muninn_verify_contract` to verify the execution contract.
 <!-- muninn:rules:end -->

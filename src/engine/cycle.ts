@@ -51,7 +51,8 @@ import {
   type PromotionRetryResult,
 } from "./promotionRepair";
 import { resolveDatabasePath } from "@dahch/muninn";
-import type { RuntimePort, RuntimeSession } from "./agent/port.js";
+import { buildReceiptTools } from "./receipts";
+import type { RuntimePort, RuntimeSession, RuntimeToolCall } from "./agent/port.js";
 import { asRuntimePort } from "./agent/legacy-bridge.js";
 import {
   diffWorld,
@@ -330,6 +331,15 @@ export class CycleEngine {
    * receipt can state what this increment actually cost.
    */
   private iterationUsage?: UsageTotals;
+  /**
+   * Tool calls the runtime reported for the *current* iteration (ADR-77).
+   *
+   * Only a runtime that owns its loop can fill this; a guest leaves it empty and
+   * the receipt records no ledger at all rather than an empty one.
+   */
+  private iterationToolCalls?: Array<{ call: RuntimeToolCall; phase: PhaseName }>;
+  /** Policy rule names the runtime enforced during the current iteration. */
+  private iterationPolicyRules?: string[];
   private abortRequested = false;
   private worktrees?: WorktreeManager;
   private sandboxEnabledCache?: boolean;
@@ -763,6 +773,8 @@ export class CycleEngine {
     // A new increment starts a new measurement window; the run's cumulative
     // total in `state.usage` is intentionally not reset here.
     this.iterationUsage = undefined;
+    this.iterationToolCalls = undefined;
+    this.iterationPolicyRules = undefined;
     // When sandboxing is enabled, isolate the iteration in a git worktree and
     // run every phase against `workPath`; the primary working tree is only
     // touched by `promoteSandbox` on success. The sandbox is created first so
@@ -1047,6 +1059,15 @@ export class CycleEngine {
         }
       }
 
+      // The ledger is collected only when the runtime reported one; a guest
+      // runtime leaves it undefined, and the receipt then carries no `tools` block.
+      const recordedCalls: Array<{ call: RuntimeToolCall; phase: PhaseName }> = this.iterationToolCalls ?? [];
+      const policyRules: string[] = this.iterationPolicyRules ?? [];
+      const receiptTools =
+        recordedCalls.length > 0 || policyRules.length > 0
+          ? buildReceiptTools(recordedCalls, workPath, policyRules)
+          : undefined;
+
       // Write the receipt *before* promotion so it pins the verified tree.
       const receipt = buildIterationReceipt({
         profile: this.cfg.profile,
@@ -1058,6 +1079,7 @@ export class CycleEngine {
         verdicts,
         preExecuteTree,
         usage: this.iterationUsage,
+        ...(receiptTools ? { tools: receiptTools } : {}),
       });
       if (receipt) {
         // A missing working-tree signature is the condition the read-only guard
@@ -1669,6 +1691,28 @@ export class CycleEngine {
     try {
       return await fn(scopedCtx, session.id);
     } finally {
+      // Collect the ledger before closing: a runtime that owns its loop reports
+      // every call, and the receipt attributes them to the phase that made them.
+      // A session that cannot enumerate its calls contributes nothing (ADR-77).
+      try {
+        const rules = session.toolPolicy?.() ?? [];
+        if (rules.length > 0) {
+          const known = new Set(this.iterationPolicyRules ?? []);
+          for (const rule of rules) known.add(rule);
+          this.iterationPolicyRules = [...known];
+        }
+        const ledger = session.toolLedger?.() ?? [];
+        if (ledger.length > 0) {
+          const entries = this.iterationToolCalls ?? [];
+          for (const call of ledger) {
+            entries.push({ call, phase: label as PhaseName });
+          }
+          this.iterationToolCalls = entries;
+        }
+      } catch {
+        // A ledger that cannot be read is a missing block in the receipt, never a
+        // failed phase.
+      }
       if (this.activeSession === session) this.activeSession = previous;
       await session.close();
     }

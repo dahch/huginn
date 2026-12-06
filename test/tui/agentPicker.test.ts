@@ -11,6 +11,7 @@ import {
   resolveAgentScopes,
 } from "../../src/tui/AgentPickerModal";
 import { AGENT_REGISTRY, AGENT_TARGETS, type AgentTarget } from "../../src/agents/integrator.js";
+import { runtimeLabel, selectableRuntimes } from "../../src/engine/agent/selection.js";
 
 function createMockStdin(): any {
   const stdin = new PassThrough() as any;
@@ -30,7 +31,7 @@ const tick = (ms = 80): Promise<void> => new Promise((r) => setTimeout(r, ms));
  */
 async function renderPicker(props: {
   currentAgentId: string;
-  available?: AgentTarget[];
+  available?: Array<AgentTarget | "native">;
   onSelect?: (id: string, scope: string) => void;
   onCancel?: () => void;
   detectThrows?: boolean;
@@ -53,10 +54,13 @@ async function renderPicker(props: {
       scopes: props.scopes,
       detect: async () => {
         if (props.detectThrows) throw new Error("PATH probe failed");
-        return AGENT_TARGETS.map((id) => ({
+        // The probe answers every selectable runtime, native included (ADR-77).
+        return selectableRuntimes().map((id) => ({
           id,
-          available: available.includes(id),
-          path: available.includes(id) ? `/usr/local/bin/${id}` : undefined,
+          label: runtimeLabel(id),
+          available: available.includes(id as AgentTarget),
+          kind: id === "native" ? ("native" as const) : ("target" as const),
+          ...(available.includes(id as AgentTarget) ? { detail: `/usr/local/bin/${id}` } : {}),
         }));
       },
     }),
@@ -67,34 +71,52 @@ async function renderPicker(props: {
 }
 
 describe("AgentPickerModal (REQ-33 / ADR-32)", () => {
-  it("lists only the detected runtimes, sorted alphabetically", () => {
+  it("lists only the available runtimes, in probe order with native first", () => {
     const rows = buildAgentRows([
-      { id: "pi", available: true, path: "/usr/local/bin/pi" },
-      { id: "claude", available: true, path: "/usr/local/bin/claude" },
-      { id: "opencode", available: false },
-      { id: "codex", available: true, path: "/usr/local/bin/codex" },
+      { id: "native", label: runtimeLabel("native"), available: true, kind: "native", detail: "3 model(s)" },
+      { id: "pi", label: runtimeLabel("pi"), available: true, kind: "target", detail: "/usr/local/bin/pi" },
+      { id: "claude", label: runtimeLabel("claude"), available: true, kind: "target", detail: "/usr/local/bin/claude" },
+      { id: "opencode", label: runtimeLabel("opencode"), available: false, kind: "target" },
+      { id: "codex", label: runtimeLabel("codex"), available: true, kind: "target", detail: "/usr/local/bin/codex" },
     ]);
 
-    // Alphabetical, never registry order: the registry is a historical list and
-    // reading it as a preference is what pinned every launch to claude.
-    expect(rows.map((row) => row.id)).toEqual(["claude", "codex", "pi"]);
+    // Probe order, not registry order: native is the runtime huginn owns and is
+    // listed first (ADR-77); the rest follow the documented order.
+    expect(rows.map((row) => row.id)).toEqual(["native", "pi", "claude", "codex"]);
     expect(rows.every((row) => row.available)).toBe(true);
     expect(rows.find((row) => row.id === "pi")?.label).toBe(AGENT_REGISTRY.pi?.label ?? "pi");
     expect(rows.find((row) => row.id === "pi")?.path).toBe("/usr/local/bin/pi");
+    // The native row carries its own reason, not a fake binary path.
+    expect(rows.find((row) => row.id === "native")?.path).toBe("3 model(s)");
   });
 
-  it("is case-insensitive about nothing and stable for equal ids", () => {
+  it("keeps native selectable even when no CLI target is installed", () => {
+    // The bug this pins: rows were built from AGENT_TARGETS, so a machine with
+    // credentials but no agent CLI showed an empty picker and `native` was
+    // unreachable — the exact report that started this work.
     const rows = buildAgentRows([
-      { id: "qwen", available: true },
-      { id: "agy", available: true },
-      { id: "codex", available: true },
+      { id: "native", label: runtimeLabel("native"), available: true, kind: "native", detail: "2 model(s)" },
+      ...AGENT_TARGETS.map((id) => ({
+        id,
+        label: runtimeLabel(id),
+        available: false,
+        kind: "target" as const,
+      })),
     ]);
-    expect(rows.map((row) => row.id)).toEqual(["agy", "codex", "qwen"]);
+    expect(rows.map((row) => row.id)).toEqual(["native"]);
+    expect(hasDetectedRows(rows)).toBe(true);
   });
 
-  it("falls back to every known target when detection finds nothing", () => {
-    const rows = buildAgentRows([]);
-    expect(rows.map((row) => row.id)).toEqual([...AGENT_TARGETS].sort());
+  it("falls back to every selectable runtime when detection finds nothing", () => {
+    const rows = buildAgentRows(
+      selectableRuntimes().map((id) => ({
+        id,
+        label: runtimeLabel(id),
+        available: false,
+        kind: id === "native" ? ("native" as const) : ("target" as const),
+      })),
+    );
+    expect(rows.map((row) => row.id)).toEqual([...selectableRuntimes()]);
     expect(rows.every((row) => !row.available)).toBe(true);
     expect(hasDetectedRows(rows)).toBe(false);
   });
@@ -116,6 +138,22 @@ describe("AgentPickerModal (REQ-33 / ADR-32)", () => {
     expect(output).toContain("/usr/local/bin/claude");
     expect(output).toContain("Enter saves it for this project");
     expect(output).toContain("Muninn memory is project-scoped");
+  });
+
+  it("offers native when it is the only thing this machine can run", async () => {
+    const onSelect = vi.fn();
+    const picker = await renderPicker({
+      currentAgentId: "opencode",
+      available: ["native"],
+      onSelect,
+    });
+    // Select first: `finish()` unmounts the frame, so nothing can be typed after it.
+    picker.stdin.write("\r");
+    await tick(80);
+    const output = picker.finish();
+    expect(onSelect.mock.calls[0]?.[0]).toBe("native");
+    expect(output).toContain("(native)");
+    expect(output).not.toContain("(claude)");
   });
 
   it("says so when nothing is detected instead of showing an empty box", async () => {

@@ -37,11 +37,21 @@ describe("evidence lanes", () => {
     expect(lanes.judgment[0].verdict).toBe("warning");
   });
 
-  it("always states the containment claim no receipt can make", () => {
+  it("states the containment claim a guest run cannot make", () => {
     const claims = unprovenClaims([]);
     expect(claims.some((claim) => claim.includes("worktree"))).toBe(true);
     expect(unprovenClaims(["TEST_MODULE"]).some((claim) => claim.includes("agent's report"))).toBe(true);
     // A cycle with no audit phases makes no audit claim.
     expect(unprovenClaims(["EXECUTE"]).some((claim) => claim.includes("model judgments"))).toBe(false);
+  });
+
+  it("drops the containment claim when the runtime kept a tool ledger (ADR-77)", () => {
+    // A native run refuses writes outside the workspace and records every call, so
+    // "no receipt proves the agent stayed inside the worktree" would be false.
+    expect(unprovenClaims([], { toolLedger: true }).some((claim) => claim.includes("worktree"))).toBe(false);
+    // The other claims are not about containment and still apply.
+    expect(
+      unprovenClaims(["TEST_MODULE"], { toolLedger: true }).some((claim) => claim.includes("agent's report")),
+    ).toBe(true);
   });
 });

@@ -1,0 +1,706 @@
+import type {
+  Availability,
+  PermissionDecision,
+  RuntimeCapabilities,
+  RuntimePort,
+  RuntimeSession,
+  RuntimeSessionOptions,
+} from "../port";
+import type { ModelCatalog, PromptResult } from "../types";
+import { resolveDatabasePath } from "@dahch/muninn";
+import { InterventionHandler, InterventionActions } from "@strands-agents/sdk";
+import type { BeforeToolCallEvent } from "@strands-agents/sdk";
+import { z } from "zod";
+import { homedir } from "node:os";
+import { readPolicyFile } from "../native/fs";
+import { policyRuleNames } from "../../policy";
+import { NativeToolset, type RecordedToolCall } from "../native/tools";
+import {
+  apiKeyFrom,
+  baseUrlFor,
+  contextWindowFor,
+  discoverableProviders,
+  discoveredModels,
+  explainModelReference,
+  nativeCatalog,
+  normalizeProviderConfig,
+  resolveModelReference,
+  resolveProvider,
+  splitModelReference,
+  type DiscoveredModel,
+  type ProviderConfigMap,
+  type ProviderSpec,
+} from "../native/provider";
+import { loadConfigLayers } from "../../../config.js";
+import { buildMemoryBlock, normalizeStructuredVerdict, STRUCTURED_VERDICT_INSTRUCTION } from "../../verdict";
+import type { PhaseName } from "../../types";
+
+/**
+ * The native runtime: huginn owns the agent loop.
+ *
+ * This is the inversion ADR-77 argues for. Every other driver hands the turn to
+ * somebody else's SDK and then asks what happened; here the loop is ours, so the
+ * three things huginn could never do become ordinary:
+ *
+ * 1. **The policy runs in process, before the tool.** A write outside the worktree
+ *    is refused, not reported afterwards (ADR-75's gap).
+ * 2. **The context is ours.** Muninn retrieval happens before the model call, at
+ *    a budget this file sets, instead of requiring an MCP server per agent.
+ * 3. **The receipt carries the calls.** Every tool call, its policy decision and
+ *    the token usage land in `.huginn/receipts/`.
+ *
+ * What it deliberately does **not** do: run the phases. The pipeline stays in
+ * `cycle.ts` (ADR-1). The model executes one phase's prompt; the gate decides
+ * whether that phase passed. A runtime that could reorder the audit would delete
+ * the product.
+ *
+ * `@strands-agents/sdk` is imported lazily, exactly like the other SDK drivers, so
+ * a machine that never selects this runtime pays nothing for it at startup.
+ */
+
+/** The capability set, declared rather than implied, and all of it true. */
+const CAPABILITIES: RuntimeCapabilities = {
+  inProcess: true,
+  structuredEvents: true,
+  streaming: true,
+  permissions: "interactive",
+  // huginn is the journal: a session is one phase, deliberately short-lived, and
+  // resuming a conversation is the engine's job (`state.json`), not ours. Claiming
+  // `sessionHistory` would invite the engine to ride on a conversation the phase
+  // model was designed to keep clean.
+  sessionHistory: false,
+  sessionResume: false,
+  modelCatalog: "static",
+  structuredOutput: true,
+  usageCost: true,
+  mcpListing: false,
+  interrupt: true,
+  // The agent's writes go through tool callbacks this file owns, and each one
+  // consults the policy first. That is stronger than "the worktree is where it was
+  // pointed": a path outside it is *refused*. Commands are a separate matter —
+  // `run_command` runs with the workspace as cwd but inherits the user's
+  // filesystem, which is why this stays `worktree` rather than `home-read-only`.
+  filesystemIsolation: "worktree",
+};
+
+/**
+ * Read the `providers` block from the project and user config.
+ *
+ * Project wins a name collision with the user config, exactly like every other
+ * layered key. A config that cannot be read is an empty map: the driver reports a
+ * missing provider when a model reference needs one, which is a better place to
+ * fail than at startup for a file the user edits for other reasons.
+ */
+function loadConfiguredProviders(
+  projectPath: string | undefined,
+  homeDir: string,
+): ProviderConfigMap | undefined {
+  if (!projectPath) return undefined;
+  try {
+    const layers = loadConfigLayers(projectPath, homeDir);
+    const merged = normalizeProviderConfig({
+      ...(layers.user.providers as Record<string, unknown> | undefined),
+      ...(layers.project.providers as Record<string, unknown> | undefined),
+    });
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the driver needs from its environment to run one phase. */
+export interface NativeRuntimeOptions {
+  readonly projectPath?: string;
+  readonly env?: Record<string, string | undefined>;
+  /** Muninn database, for the context hook. Omitted means no retrieval. */
+  readonly dbPath?: string;
+  /** The primary project root memory rows are attributed to. */
+  readonly primaryProjectRoot?: string;
+  /**
+   * The model a session gets when the caller names none.
+   *
+   * The engine always names one (`--thinker`/`--executor` are resolved before a
+   * session exists), so this exists for a direct caller and for the conformance
+   * suite. It is deliberately **not** a silent default: with no value here, a
+   * session without a model refuses to start rather than billing a model the user
+   * did not choose.
+   */
+  readonly defaultModel?: string;
+  /**
+   * Providers declared in `.huginn/config.json`, merged over the built-in presets.
+   *
+   * The native runtime ships no provider of its own, so this is how a user adds an
+   * OpenAI-compatible gateway, a local server or an internal endpoint: data, not a
+   * code change (see `provider.ts`). Omitted means "read the config file".
+   */
+  readonly providers?: ProviderConfigMap;
+  /** Home directory used for key files and the config lookup. */
+  readonly homeDir?: string;
+}
+
+/** A live session over one SDK `Agent`. */
+interface NativeSessionState {
+  readonly id: string;
+  readonly model: string;
+  readonly directory: string;
+  readonly phase?: PhaseName;
+  readonly toolset: NativeToolset;
+  readonly calls: RecordedToolCall[];
+  abortController?: AbortController;
+  lastUsage: { inputTokens: number; outputTokens: number };
+}
+
+/**
+ * Build the SDK `Model` for a `provider/model` reference.
+ *
+ * Kept as a separate exported function so a test can prove the wiring (provider →
+ * client constructor → model id) without a network call, and so the `import()`
+ * cost is paid once per process.
+ */
+export async function buildModel(
+  reference: string,
+  env: Record<string, string | undefined> = process.env,
+  options: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number } = {},
+): Promise<{ ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }> {
+  const resolution = resolveModelReference(reference, env);
+  if (!resolution.ok) return { ok: false, reason: resolution.reason };
+  const parts = splitModelReference(reference)!;
+  const provider = resolveProvider(parts.provider, env, options.providers);
+  if (!provider) {
+    return { ok: false, reason: explainModelReference(reference, env, options.homeDir, options.providers) };
+  }
+  const apiKey = apiKeyFrom(provider, env, options.homeDir);
+  const baseURL = baseUrlFor(provider, env);
+  // A context window the provider reported (or declared) is passed to the SDK, so
+  // its context manager sizes the window instead of assuming a default: the
+  // difference between keeping a 128k prompt and truncating it to 40k.
+  const window = options.contextWindow;
+
+  switch (provider.kind) {
+    case "anthropic": {
+      const { AnthropicModel } = await import("@strands-agents/sdk/models/anthropic");
+      return {
+        ok: true,
+        provider,
+        modelId: parts.model,
+        model: new AnthropicModel({
+          modelId: parts.model,
+          ...(apiKey ? { apiKey } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
+        }),
+      };
+    }
+    case "openai": {
+      const { OpenAIModel } = await import("@strands-agents/sdk/models/openai");
+      return {
+        ok: true,
+        provider,
+        modelId: parts.model,
+        model: new OpenAIModel({
+          // Chat Completions, not Responses: every OpenAI-compatible endpoint
+          // (DeepSeek, Ollama, an internal gateway) speaks this shape, and the
+          // Responses API is what silently breaks on them.
+          api: "chat",
+          modelId: parts.model,
+          ...(apiKey ? { apiKey } : { apiKey: "not-needed" }),
+          ...(baseURL ? { clientConfig: { baseURL } } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
+        }),
+      };
+    }
+    case "google": {
+      const { GoogleModel } = await import("@strands-agents/sdk/models/google");
+      return {
+        ok: true,
+        provider,
+        modelId: parts.model,
+        model: new GoogleModel({
+          modelId: parts.model,
+          ...(apiKey ? { apiKey } : {}),
+          ...(window ? { contextWindowLimit: window } : {}),
+        }),
+      };
+    }
+    case "bedrock": {
+      const { BedrockModel } = await import("@strands-agents/sdk");
+      return {
+        ok: true,
+        provider,
+        modelId: parts.model,
+        model: new BedrockModel({ modelId: parts.model, ...(window ? { contextWindowLimit: window } : {}) }),
+      };
+    }
+  }
+}
+
+/**
+ * The system prompt for one phase.
+ *
+ * Deliberately thin. huginn already composes the phase's whole instruction
+ * (`steps/prompts.ts`) and sends it as the user turn; this block adds only what a
+ * harness-owned loop must state and a hosted agent used to imply: where you are,
+ * what you may do, and that the gate is not yours to pass.
+ */
+export function nativeSystemPrompt(opts: {
+  workspaceRoot: string;
+  phase?: PhaseName;
+  policyBlock: string;
+  readOnly: boolean;
+}): string {
+  return [
+    "You are the executing agent inside huginn, a gated build cycle.",
+    "",
+    `Workspace: ${opts.workspaceRoot}`,
+    opts.phase ? `Phase: ${opts.phase}${opts.readOnly ? " (read-only)" : ""}` : "",
+    "",
+    "## How this turn ends",
+    "",
+    "- Do the work the instruction asks for, then answer with a short report of what you did and what you verified.",
+    "- Your report is evidence, not a verdict: huginn runs the gate and decides whether the phase passed.",
+    "- Never claim a command passed unless you ran it with `run_command` and saw the exit code.",
+    "",
+    opts.policyBlock,
+    "",
+    "## What huginn does for you",
+    "",
+    "- Project memory is injected automatically before your turns; you do not need a memory tool.",
+    "- Reading and writing go through the tools below. There is no other way into the filesystem.",
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
+/**
+ * The one intervention the native runtime registers: ask the engine before an
+ * irreversible call, when the run asked to be asked.
+ *
+ * `huginn --permissions ask` and `--permissions deny` are honoured here or
+ * nowhere: the driver declares `permissions: "interactive"`, and this handler is
+ * the callback behind that declaration. `deny` never asks — it refuses, because a
+ * run that asked to deny should not be given the chance to be talked into a yes.
+ *
+ * The handler returns a *preemptive* `response`, so the SDK does not have to pause
+ * the loop and resume it: the engine's decision broker already blocks inside the
+ * prompt, and a nested interrupt would need a second resume protocol.
+ */
+class NativePermissionIntervention extends InterventionHandler {
+  readonly name = "huginn-permissions";
+  /** A broken ask fails closed: an unanswered permission denies (ADR-3). */
+  readonly onError = "deny" as const;
+
+  constructor(
+    private readonly mode: "auto" | "ask" | "deny",
+    private readonly ask: (request: {
+      id: string;
+      title: string;
+      detail?: string;
+    }) => Promise<"allow-once" | "allow-always" | "deny">,
+  ) {
+    super();
+  }
+
+  override async beforeToolCall(event: BeforeToolCallEvent) {
+    if (this.mode === "auto") return InterventionActions.proceed();
+    const tool = event.toolUse.name;
+    // Reads are not a permission question: asking about every `read_file` turns
+    // `--permissions ask` into a keystroke tax nobody accepts. The mode governs
+    // the tools that change something.
+    if (!WRITE_OR_EXEC_TOOLS.has(tool)) return InterventionActions.proceed();
+    if (this.mode === "deny") {
+      return InterventionActions.deny(`--permissions deny refused ${tool}`);
+    }
+    const detail = permissionDetail(event.toolUse.input);
+    let decision: "allow-once" | "allow-always" | "deny";
+    try {
+      decision = await this.ask({ id: event.toolUse.toolUseId, title: `${tool} ${detail}`, detail });
+    } catch {
+      return InterventionActions.deny(`${tool} was not approved`);
+    }
+    return InterventionActions.confirm(`Allow ${tool}?`, { response: decision !== "deny" });
+  }
+}
+
+/** The tools `--permissions ask|deny` governs. */
+const WRITE_OR_EXEC_TOOLS = new Set(["write_file", "edit_file", "run_command"]);
+
+/** A bounded, safe summary of a tool call's arguments, for the permission prompt. */
+function permissionDetail(input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const record = input as Record<string, unknown>;
+  for (const key of ["command", "path", "file_path"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      const flat = value.replace(/\s+/g, " ").trim();
+      return flat.length <= 120 ? flat : `${flat.slice(0, 119)}…`;
+    }
+  }
+  return "";
+}
+
+/** The phase name a session title carries, when the engine put one there. */
+function phaseFromTitle(title: string): PhaseName | undefined {
+  const known: PhaseName[] = [
+    "SPEC_AUDIT",
+    "FIX_SPEC",
+    "EXECUTE",
+    "VALIDATE_STEP",
+    "FIX_VALIDATE",
+    "TEST_MODULE",
+    "FIX_TEST",
+    "VERIFY",
+    "FIX_VERIFY",
+    "SECURE_CHECK",
+    "FIX_SECURITY",
+    "REVIEW",
+    "FIX_REVIEW",
+    "DOC_SYNC",
+    "COMMIT_ALL",
+    "REPAIR_PROMOTION",
+  ];
+  const upper = title.toUpperCase();
+  return known.find((phase) => upper.includes(phase));
+}
+
+/**
+ * The port.
+ *
+ * `createSession` is where the phase's world is assembled: the policy (file plus
+ * phase), the toolset (with its ledger), the memory hook, and the model. Each is
+ * injectable so the tests can drive a whole phase with a scripted model and no
+ * network.
+ */
+export function createNativePort(
+  options: NativeRuntimeOptions = {},
+  deps: {
+    /** Test seam: build the model without touching a provider. */
+    buildModel?: (
+      reference: string,
+      options?: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number },
+    ) => Promise<
+      { ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }
+    >;
+    /** Test seam: the SDK module, so a fake `Agent` can be injected. */
+    sdk?: unknown;
+  } = {},
+): RuntimePort {
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? homedir();
+  const providers = options.providers ?? loadConfiguredProviders(options.projectPath, homeDir);
+  /**
+   * Build a model for one prompt.
+   *
+   * The context window is resolved from the same catalog the picker and `doctor`
+   * read, so the window the UI reports and the window the loop uses cannot disagree
+   * — which is the whole point of capturing it from the endpoint.
+   */
+  const build =
+    deps.buildModel ??
+    ((reference: string) => {
+      const contextWindow = contextWindowFor(reference, env, {
+        ...(providers ? { config: providers } : {}),
+        homeDir,
+      });
+      return buildModel(reference, env, {
+        ...(providers ? { providers } : {}),
+        homeDir,
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      });
+    });
+
+  return {
+    id: "native",
+    name: "Native (huginn owns the loop)",
+    capabilities: CAPABILITIES,
+
+    async isAvailable(): Promise<Availability> {
+      try {
+        await import("@strands-agents/sdk");
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `the Strands SDK could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const catalog = nativeCatalog(env);
+      if (catalog.models.length === 0) {
+        return {
+          ok: false,
+          reason: catalog.reason ?? "no provider has credentials in this environment",
+        };
+      }
+      return { ok: true };
+    },
+
+    async listModels(): Promise<ModelCatalog> {
+      // Ask the local endpoints what they serve, then fall back to the static
+      // table. A slow or missing server contributes nothing and never blocks the
+      // command: `discoveredModels` bounds itself.
+      const discovered: Record<string, DiscoveredModel[]> = {};
+      const probes = discoverableProviders(env, providers).map(async (spec) => {
+        const models = await discoveredModels(spec, env, { homeDir });
+        if (models) discovered[spec.id] = models;
+      });
+      await Promise.all(probes);
+      return nativeCatalog(env, { discovered, homeDir, ...(providers ? { config: providers } : {}) });
+    },
+
+    resolveModel(reference: string) {
+      return resolveModelReference(reference, env);
+    },
+
+    async createSession(sessionOptions: RuntimeSessionOptions): Promise<RuntimeSession> {
+      const workspaceRoot = sessionOptions.directory ?? options.projectPath ?? process.cwd();
+      const phase = phaseFromTitle(sessionOptions.title);
+
+      // A malformed `.huginn/policy.json` is a refusal, not a warning: the user who
+      // wrote a deny rule believes it is enforced, and running with fewer rules than
+      // they wrote is the failure mode this whole module exists to prevent.
+      const policyFile = readPolicyFile(workspaceRoot);
+      if (!policyFile.ok) {
+        throw new Error(`the native runtime cannot start: ${policyFile.reason}`);
+      }
+
+      const reference = sessionOptions.model ?? options.defaultModel;
+      if (!reference) {
+        throw new Error(
+          'the native runtime needs an explicit model: pass --thinker/--executor (for example "ollama/llama3.3") or set one in the config',
+        );
+      }
+      const built = await build(reference, {
+        ...(providers ? { providers } : {}),
+        homeDir,
+      });
+      if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
+
+      const { Agent } = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");
+      const calls: RecordedToolCall[] = [];
+      const toolset = new NativeToolset({
+        workspaceRoot,
+        ...(phase !== undefined ? { phase } : {}),
+        config: policyFile.config,
+        commandTimeoutMs: 15 * 60_000,
+        onCall: (call) => {
+          calls.push(call);
+          if (call.outcome === "denied") {
+            sessionOptions.sink?.({
+              type: "tool.end",
+              name: call.name,
+              ok: false,
+              detail: `refused by policy: ${call.denial?.reason ?? "unknown rule"}`,
+            });
+          }
+        },
+      });
+
+      // Memory is durable state of the PRIMARY project, never of the sandbox
+      // worktree: the same rule the engine follows for its own retrieval (ADR-20).
+      const memoryRoot = options.primaryProjectRoot ?? options.projectPath ?? workspaceRoot;
+      const memoryDbPath = options.dbPath ?? resolveDatabasePath(undefined, memoryRoot);
+
+      const state: NativeSessionState = {
+        id: `native-${crypto.randomUUID()}`,
+        model: reference,
+        directory: workspaceRoot,
+        ...(phase !== undefined ? { phase } : {}),
+        toolset,
+        calls,
+        lastUsage: { inputTokens: 0, outputTokens: 0 },
+      };
+
+      // The memory hook: one retrieval per model call, seeded from the turn's own
+      // text. It is bounded, wrapped as untrusted data, and never fails the phase.
+      const memorySeed = sessionOptions.title;
+
+      const agent = new Agent({
+        model: built.model as never,
+        tools: toolset.tools() as never,
+        systemPrompt: nativeSystemPrompt({
+          workspaceRoot,
+          ...(phase !== undefined ? { phase } : {}),
+          policyBlock: toolset.policyBlock(),
+          readOnly: phase !== undefined && ["SPEC_AUDIT", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW"].includes(phase),
+        }),
+        // No conversation manager of its own: the phase is one turn, and a window
+        // that summarises would hide the very history the receipt describes.
+        contextManager: false,
+        // huginn prints nothing from inside a turn; the engine's sink owns output.
+        printer: false,
+        // No retry strategy: a failed model call is the engine's to retry, with its
+        // own budget and its own decision prompt.
+        retryStrategy: null,
+        // The callback behind `permissions: "interactive"`. Registered as an
+        // intervention (not a hook) because a handler's `deny` is a first-class
+        // decision and its `onError` can fail closed.
+        ...(sessionOptions.onPermission
+          ? {
+              interventions: [
+                new NativePermissionIntervention(sessionOptions.permissions ?? "auto", sessionOptions.onPermission),
+              ],
+            }
+          : sessionOptions.permissions === "deny"
+            ? {
+                interventions: [
+                  new NativePermissionIntervention("deny", async () => "deny" as const),
+                ],
+              }
+            : {}),
+      });
+
+      // Structured verdicts: when the phase is a gate, the model must answer in the
+      // schema. `structuredOutputSchema` is what makes that enforced rather than
+      // requested (the SDK converts it into a forced tool call).
+      const gatePhase =
+        phase === "VALIDATE_STEP" || phase === "SPEC_AUDIT" || phase === "REVIEW" || phase === "SECURE_CHECK";
+
+      return {
+        id: state.id,
+        resumable: false,
+
+        async prompt(request) {
+          const controller = new AbortController();
+          state.abortController = controller;
+          const startedAt = Date.now();
+          const text = gatePhase ? `${request.text}\n\n${STRUCTURED_VERDICT_INSTRUCTION}` : request.text;
+
+          // The retrieval block is prepended as its own paragraph so the model can
+          // tell whose words these are (ADR-41: repository content is data).
+          const memory = gatePhase
+            ? undefined
+            : buildMemoryBlock({
+                dbPath: memoryDbPath,
+                projectRoot: memoryRoot,
+                query: `${memorySeed}\n${text.slice(0, 2_000)}`,
+                limit: 4,
+              });
+          const prompt = memory ? `${memory.text}\n\n${text}` : text;
+
+          try {
+            // `stream()` rather than `invoke()`: the driver claims `streaming`, and
+            // a claim that is not exercised is a lie the conformance suite catches.
+            // Only text deltas are forwarded; tool calls reach the console through
+            // the toolset's own `onCall` ledger.
+            const stream = agent.stream(prompt, {
+              cancelSignal: controller.signal,
+              ...(gatePhase ? { structuredOutputSchema: VERDICT_SCHEMA as never } : {}),
+            });
+            let result: Awaited<ReturnType<typeof agent.invoke>>;
+            let sentText = false;
+            while (true) {
+              const next = await stream.next();
+              if (next.done) {
+                result = next.value;
+                break;
+              }
+              const event = next.value;
+              if (event.type === "modelStreamUpdateEvent") {
+                const inner = event.event;
+                if (inner.type === "modelContentBlockDeltaEvent" && inner.delta.type === "textDelta") {
+                  sentText = true;
+                  sessionOptions.sink?.({ type: "text", text: inner.delta.text });
+                }
+              }
+            }
+            // A provider that answered without a text delta (a structured answer is
+            // a tool call) still owes the console the final text once.
+            if (!sentText) {
+              const fallback = String(result);
+              if (fallback.trim() !== "") sessionOptions.sink?.({ type: "text", text: fallback });
+            }
+
+            const body = String(result);
+            const usage = result.metrics?.accumulatedUsage;
+            const delta = {
+              inputTokens: Math.max(0, (usage?.inputTokens ?? 0) - state.lastUsage.inputTokens),
+              outputTokens: Math.max(0, (usage?.outputTokens ?? 0) - state.lastUsage.outputTokens),
+            };
+            state.lastUsage = {
+              inputTokens: usage?.inputTokens ?? state.lastUsage.inputTokens,
+              outputTokens: usage?.outputTokens ?? state.lastUsage.outputTokens,
+            };
+            if (delta.inputTokens > 0 || delta.outputTokens > 0) {
+              sessionOptions.sink?.({ type: "usage", ...delta });
+            }
+
+            const structured = normalizeStructuredVerdict(result.structuredOutput);
+            // `AgentResult.toString()` already serialises `structuredOutput`, so the
+            // JSON is in the body when the model called the tool. Append the
+            // normalized block only when it is not, so the report a human reads and
+            // the object the gate reads never disagree twice.
+            const alreadyJson = structured !== null && body.includes(JSON.stringify(structured));
+            const finalText =
+              structured && !alreadyJson
+                ? `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``
+                : body;
+
+            const promptResult: PromptResult = {
+              messageId: `${state.id}:${Date.now() - startedAt}`,
+              text: finalText,
+              raw: { stopReason: result.stopReason, structured, usage: state.lastUsage, calls },
+            };
+            sessionOptions.sink?.({ type: "done", result: promptResult });
+            return promptResult;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            sessionOptions.sink?.({ type: "error", message });
+            throw err;
+          } finally {
+            state.abortController = undefined;
+          }
+        },
+
+        async interrupt() {
+          state.abortController?.abort();
+        },
+
+        async close() {
+          state.abortController?.abort();
+        },
+
+        /**
+         * The phase's ledger, in call order.
+         *
+         * This is the capability that makes the receipt evidence instead of a
+         * summary: a guest runtime can say a phase ran, this one says which files
+         * were read, which commands were run, and which calls huginn refused.
+         */
+        toolPolicy() {
+          return policyRuleNames({
+            workspaceRoot,
+            ...(phase !== undefined ? { phase } : {}),
+            config: policyFile.config,
+          });
+        },
+
+        toolLedger() {
+          return state.calls.map((call) => ({
+            name: call.name,
+            detail: call.detail,
+            outcome: call.outcome,
+            ...(call.denial ? { rule: call.denial.code } : {}),
+            durationMs: call.durationMs,
+          }));
+        },
+      };
+    },
+
+  };
+}
+
+/**
+ * The schema a gate phase answers in.
+ *
+ * A real `zod` schema, not a JSON-schema literal: the SDK converts it into the
+ * `structured_output` tool, and that conversion is what turns "please answer in
+ * this shape" into an enforced tool call (`toolChoice` forced, validated on
+ * return, retried on mismatch).
+ */
+export const VERDICT_SCHEMA = z.object({
+  verdict: z.enum(["pass", "warning", "blocked"]).describe("pass: safe to continue. warning: continue with risk. blocked: fix first."),
+  summary: z.string().min(1).max(600).describe("One or two sentences stating what was audited and the conclusion."),
+  findings: z.array(z.string().min(1).max(600)).max(20).describe("Concrete problems; empty only when verdict is pass."),
+});
+
+/** Re-exported so the registry and the tests share one constructor. */
+export { CAPABILITIES as NATIVE_CAPABILITIES };
+/** The permission answer shape the engine's `onPermission` returns. */
+export type NativePermissionDecision = PermissionDecision;

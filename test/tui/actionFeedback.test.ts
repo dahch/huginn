@@ -240,6 +240,31 @@ describe("every command acknowledges itself (REQ-31 / AC-31.1)", () => {
     expect((agent.messages as string[]).some((m) => m.startsWith("…"))).toBe(true);
   });
 
+  it("accepts `/agent native`, the runtime with no provisioning row (ADR-77)", async () => {
+    // The reported bug: every gate compared against AGENT_TARGETS, so the console
+    // answered "Unknown agent target" for the one runtime huginn owns.
+    const live = createMockLive();
+    (live.switchRuntime as any).mockResolvedValue({ id: "native", name: "Native (huginn owns the loop)" });
+    const harness = await mountLive(live);
+    await run(harness.stdin, "/agent native");
+    harness.unmount();
+
+    expect(live.switchRuntime).toHaveBeenCalledWith("native", "session");
+    const messages = harness.messages as string[];
+    expect(messages.some((m) => m.includes('Switching runtime to "native"'))).toBe(true);
+    expect(messages.some((m) => m.includes("Unknown runtime"))).toBe(false);
+  });
+
+  it("names the selectable runtimes when `/agent` gets an unknown id", async () => {
+    const harness = await mountLive(createMockLive());
+    await run(harness.stdin, "/agent not-a-runtime");
+    harness.unmount();
+    const messages = harness.messages as string[];
+    const warning = messages.find((m) => m.includes("Unknown runtime"));
+    expect(warning).toBeDefined();
+    expect(warning).toContain("native");
+  });
+
   it("acknowledges every modal it opens (REQ-31 / AC-31.1)", async () => {
     // The modal-body strings are asserted rather than the banner rows: this
     // non-TTY harness concatenates Ink's incremental frames, which can overwrite

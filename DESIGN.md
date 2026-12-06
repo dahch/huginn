@@ -66,6 +66,7 @@ src/
 │   │   ├── genericTargets.ts  GENERIC_TARGET_SPECS: binary, argv, prompt channel, model flag and permission switch for every CLI-only target (M4b)
 │   │   ├── port.ts            RuntimeId/RuntimeCapabilities/RuntimePort: the driver-neutral contract (M4b split)
 │   │   ├── conformance.ts     the capability contract every driver must honour (fails a driver that claims more than it delivers)
+│   │   ├── selection.ts       selectableRuntimes / isRuntimeSelection / runtimeLabel / probeSelectableRuntimes: the ONE list of runnable things and its availability probe (ADR-78)
 │   │   ├── mcpConfig.ts       project MCP config discovery + parsing (`loadProjectMcpConfig`, `readMcpConfigFile`), reserved-key screening, sanitized server entries
 │   │   ├── binaryUtils.ts     isExecutableBinary: the PATH/binary probe the registry resolves with
 │   │   ├── legacy-bridge.ts   toRuntimePort / asRuntimePort: bridge a CLI adapter into the port (no reverse bridge)
@@ -94,6 +95,12 @@ src/
 │   ├── agent/drivers/pi-sdk.ts    native pi port: in-process createAgentSession(), model switching, `pi mcp list --json` bridge
 │   ├── agent/drivers/codex-sdk.ts native codex port: a persisted `Thread` from @openai/codex-sdk (no abort, no streaming)
 │   ├── agent/drivers/claude-sdk.ts native claude port: optional non-OSS SDK, real interrupt via AbortController
+│   ├── agent/drivers/native.ts    huginn's OWN loop (ADR-77): RuntimePort over @strands-agents/sdk, the toolset, the memory hook, structured verdicts, the per-phase ledger
+│   ├── agent/native/tools.ts      the six tools and the policy wrapper that decides every call before it runs, with a ledger
+│   ├── agent/native/fs.ts         byte/line/entry-bounded read, list, search, write, edit + `.huginn/policy.json` reader
+│   ├── agent/native/provider.ts   provider table + `providers` config + `GET /models` discovery + context-window capture (ADR-79)
+│   ├── policy.ts                  decideToolCall: workspace containment (realpath), read-only phases, command denylist, protected paths, budget (ADR-77)
+│   ├── verdict.ts                 structured verdict contract + the bounded, untrusted-wrapped Muninn memory hook (ADR-77)
 │   ├── memory/db.ts        fail-open open + topic-keyed upsert (never creates for a reader)
 │   ├── memory/queries.ts   decisions, observations and module-symbol SQL over Muninn
 │   ├── memory/adr.ts       parse `## ADR-N` and persist decisions (REQ-64)
@@ -179,8 +186,10 @@ src/
 
 ### Runtime wiring (`src/cli.ts` → engine → frontends)
 
-The engines consume `RuntimePort` only. `getEnginePort(target)` returns the native driver (pi,
-codex, claude, opencode) or a bridged configured generic adapter; `cli.ts` calls
+The engines consume `RuntimePort` only. `getEnginePort(selection)` returns huginn's own loop
+(`native`, ADR-77), the SDK driver (pi, codex, claude, qwen, kimi, opencode) or a bridged configured
+generic adapter; `selection.ts` is the one list of selectable runtimes and the probe that answers
+whether each can run here (ADR-78). `cli.ts` calls
 `port.start()`, prints `port.endpoint()`, and disposes it at the end. `opencode`'s native port
 owns the SSE subscription and fans typed events into the sessions; `src/engine/runtimeEvents.ts`
 maps them onto the bus (deltas only when the driver streams, `usage` into `state.usage`, nothing

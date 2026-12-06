@@ -27,8 +27,8 @@ import {
   profileSpec,
   type ProfileName,
 } from "../engine/profiles.js";
-import { isAgentTarget } from "../engine/agent/registry.js";
-import { AGENT_TARGETS } from "../agents/integrator.js";
+import { isAgentTarget, isRuntimeSelection } from "../engine/agent/registry.js";
+import { AGENT_TARGETS, runtimeSelectionList } from "../agents/integrator.js";
 
 export function printConfigUsage(): void {
   console.log(`huginn config — Persistent model, profile and runtime configuration
@@ -117,8 +117,8 @@ export async function handleConfigCommand(
     // Only the *persisted* layers are described here; detection happens at launch
     // and needs PATH, so claiming a resolved runtime from this command would lie.
     const persistedAgent =
-      (isAgentTarget(layers.project.agent ?? "") && layers.project.agent) ||
-      (isAgentTarget(layers.user.agent ?? "") && layers.user.agent) ||
+      (isRuntimeSelection(layers.project.agent ?? "") && layers.project.agent) ||
+      (isRuntimeSelection(layers.user.agent ?? "") && layers.user.agent) ||
       undefined;
     const agentSource = persistedAgent
       ? layers.project.agent === persistedAgent
@@ -130,6 +130,29 @@ export async function handleConfigCommand(
         ? `  agent    = ${chalk.cyan(persistedAgent)}  (source: ${agentSource})`
         : `  agent    = ${chalk.cyan("auto")}  (detected from PATH at launch)`,
     );
+    // Declared providers are part of the runtime story, and they live only in the
+    // config files, so this is where a user finds out they are configured at all
+    // (ADR-79). The keys are never printed: only the ids and the endpoint.
+    const providers = {
+      ...((layers.user.providers as Record<string, unknown> | undefined) ?? {}),
+      ...((layers.project.providers as Record<string, unknown> | undefined) ?? {}),
+    };
+    const providerIds = Object.keys(providers).sort();
+    if (providerIds.length > 0) {
+      console.log(chalk.bold("[huginn] providers"));
+      for (const id of providerIds) {
+        const entry = providers[id];
+        const baseUrl =
+          entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).baseUrl === "string"
+            ? String((entry as Record<string, unknown>).baseUrl)
+            : "(no baseUrl)";
+        const format =
+          entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).format === "string"
+            ? String((entry as Record<string, unknown>).format)
+            : "openai";
+        console.log(`  ${id.padEnd(8)} = ${chalk.cyan(format)} at ${baseUrl}`);
+      }
+    }
     console.log(chalk.bold("[huginn] config files"));
     console.log(`  project: ${getProjectConfigPath(projectPath)}`);
     console.log(`  user:    ${getUserConfigPath(homeDir)}`);
@@ -176,8 +199,8 @@ export async function handleConfigCommand(
     if (rawAgent !== undefined) {
       provided = true;
       const candidate = typeof rawAgent === "string" ? rawAgent.trim().toLowerCase() : "";
-      if (!isAgentTarget(candidate)) {
-        console.error(chalk.red(`Error: --agent must be one of [${AGENT_TARGETS.join(", ")}].`));
+      if (!isRuntimeSelection(candidate)) {
+        console.error(chalk.red(`Error: --agent must be one of [${runtimeSelectionList().join(", ")}].`));
         printConfigUsage();
         process.exitCode = 1;
         return;

@@ -130,6 +130,25 @@ export type RuntimeEvent =
 
 export type EventSink = (event: RuntimeEvent) => void;
 
+/**
+ * One tool call a runtime can report after the fact, for the iteration receipt.
+ *
+ * Driver-neutral on purpose: a runtime that owns its loop knows every call and
+ * every policy decision; a guest runtime knows almost none. A runtime that cannot
+ * report one omits {@link RuntimeSession.toolLedger} entirely, and the receipt
+ * records no ledger rather than an empty one — "no calls" and "no ledger" must not
+ * look the same to a reader.
+ */
+export interface RuntimeToolCall {
+  readonly name: string;
+  /** A bounded summary of the arguments: a path or a command line, never a blob. */
+  readonly detail: string;
+  readonly outcome: "ok" | "error" | "denied";
+  /** The rule that refused the call, when `outcome` is `denied`. */
+  readonly rule?: string;
+  readonly durationMs?: number;
+}
+
 export interface RuntimeSessionOptions {
   readonly title: string;
   readonly directory?: string;
@@ -167,6 +186,22 @@ export interface RuntimeSession {
   interrupt(reason?: string): Promise<void>;
   /** Release whatever the session holds. Idempotent. */
   close(): Promise<void>;
+  /**
+   * The calls this session made, when the runtime keeps a ledger of them.
+   *
+   * Present only on a runtime that can honestly enumerate its own tool use. The
+   * engine collects whatever it returns into the iteration receipt (v3) and never
+   * infers a ledger from an absent method.
+   */
+  toolLedger?(): readonly RuntimeToolCall[];
+  /**
+   * The policy rule names this session enforced, when it enforced any.
+   *
+   * Listed so the receipt can say what was *not* allowed, not only what happened.
+   * A runtime that has no policy of its own omits this and the receipt carries an
+   * empty rule list.
+   */
+  toolPolicy?(): readonly string[];
 }
 
 export type ModelResolution =

@@ -1,7 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useInput } from "ink";
-import { AGENT_REGISTRY, AGENT_TARGETS, type AgentTarget } from "../agents/integrator.js";
-import { detectAvailableAgents } from "../engine/agent/registry.js";
+import type { RuntimeSelection } from "../agents/integrator.js";
+import {
+  NATIVE_RUNTIME_ID,
+  normalizeChoices,
+  pickerRows,
+  probeSelectableRuntimes,
+  runtimeLabel,
+  selectableRuntimes,
+  type PartialRuntimeChoice,
+  type RuntimeChoice,
+} from "../engine/agent/selection.js";
 import { sanitizeTerminalText } from "../util/text.js";
 import { Modal } from "./Modal.js";
 import { PickerList } from "./PickerList.js";
@@ -14,11 +23,22 @@ export const VISIBLE_AGENT_ROWS = 6;
 /** Rows the modal needs beyond the list window (border 2 + header 2 + note 1). */
 export const AGENT_PICKER_CHROME_ROWS = 5;
 
+/**
+ * One row of the picker.
+ *
+ * `id` is a {@link RuntimeSelection}, not an `AgentTarget`: `native` is a runtime
+ * without a provisioning row (ADR-77), and typing the row as a provisioning target
+ * is what kept it out of this list in the first place.
+ */
 export interface AgentPickerRow {
-  id: AgentTarget;
+  id: RuntimeSelection;
   label: string;
   available: boolean;
   path?: string;
+  /** `native` or a provisioning target, so the view can explain the difference. */
+  kind?: RuntimeChoice["kind"];
+  /** Why a runtime is unavailable, or where its binary lives. */
+  detail?: string;
 }
 
 /** Where a runtime change is kept (mirrors `ProfileScope`). */
@@ -31,13 +51,13 @@ export interface AgentPickerModalProps {
   /** The runtime currently driving the session (marked, not selectable-as-new). */
   currentAgentId: string;
   /** `scope` says whether the change is kept for the session, the project or globally. */
-  onSelect: (id: AgentTarget, scope: AgentScope) => void;
+  onSelect: (id: RuntimeSelection, scope: AgentScope) => void;
   onCancel: () => void;
   /**
    * Availability probe. Injected so the component is deterministic under test and
    * the view does not reach into the engine registry directly (REV-304).
    */
-  detect?: () => Promise<Array<{ id: AgentTarget; available: boolean; path?: string }>>;
+  detect?: () => Promise<Array<PartialRuntimeChoice>>;
   /** Rows the list window may use; shrinks on short terminals. */
   maxRows?: number;
   /**
@@ -99,39 +119,28 @@ export function agentPickerNote(scopes: AgentScope[]): string[] {
   return lines;
 }
 
-const byAgentId = (a: AgentPickerRow, b: AgentPickerRow): number =>
-  a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-
-function rowFor(
-  id: AgentTarget,
-  found?: { available: boolean; path?: string },
-): AgentPickerRow {
+function rowFor(choice: RuntimeChoice): AgentPickerRow {
   return {
-    id,
-    label: AGENT_REGISTRY[id]?.label ?? id,
-    available: found?.available ?? false,
-    path: found?.path,
+    id: choice.id,
+    label: choice.label ?? runtimeLabel(choice.id),
+    available: choice.available,
+    ...(choice.detail !== undefined && choice.available ? { path: choice.detail } : {}),
+    ...(choice.detail !== undefined && !choice.available ? { detail: choice.detail } : {}),
+    kind: choice.kind,
   };
 }
 
 /**
- * The runtimes this machine actually has, alphabetically.
+ * The runtimes this machine can actually run, native first.
  *
- * The picker used to render all thirteen targets in registry order, which made
- * the user scroll past eight binaries that are not installed and taught them a
- * list that says nothing about their machine. Only detected runtimes are listed;
- * when detection finds none (or the probe throws) every target is shown
- * alphabetically as unavailable, because an empty modal explains nothing.
+ * The list is no longer "the thirteen provisioning targets": `native` is a runtime
+ * with no provisioning row (ADR-77), so building rows from `AGENT_TARGETS` hid it
+ * from every picker. `pickerRows` keeps the old policy — available entries only,
+ * falling back to the full list when a probe finds nothing — while
+ * {@link probeSelectableRuntimes} supplies the list itself.
  */
-export function buildAgentRows(
-  detected: Array<{ id: AgentTarget; available: boolean; path?: string }>,
-): AgentPickerRow[] {
-  const found = new Map(detected.map((entry) => [entry.id, entry]));
-  const available = AGENT_TARGETS.map((id) => rowFor(id, found.get(id)))
-    .filter((row) => row.available)
-    .sort(byAgentId);
-  if (available.length > 0) return available;
-  return AGENT_TARGETS.map((id) => rowFor(id)).sort(byAgentId);
+export function buildAgentRows(choices: readonly PartialRuntimeChoice[]): AgentPickerRow[] {
+  return pickerRows(normalizeChoices(choices)).map(rowFor);
 }
 
 /** True when the rows describe a real installation rather than a failed probe. */
@@ -153,14 +162,14 @@ export function AgentPickerModal({
   currentAgentId,
   onSelect,
   onCancel,
-  detect = detectAvailableAgents,
+  detect = probeSelectableRuntimes,
   maxRows = VISIBLE_AGENT_ROWS,
   scopes,
 }: AgentPickerModalProps): React.ReactElement {
   const allowedScopes = useMemo(() => resolveAgentScopes(scopes), [scopes]);
   const enterScope = enterScopeFor(allowedScopes);
   const [rows, setRows] = useState<AgentPickerRow[]>(() =>
-    buildAgentRows(AGENT_TARGETS.map((id) => ({ id, available: false }))),
+    buildAgentRows(selectableRuntimes().map((id) => ({ id, label: runtimeLabel(id), available: false, kind: id === NATIVE_RUNTIME_ID ? "native" : "target" }))),
   );
   const [loading, setLoading] = useState(true);
   const [selectedIndex, setSelectedIndex] = useState(0);
