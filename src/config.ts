@@ -36,6 +36,26 @@ export interface RunConfig {
   adrPath: string;
   thinker: string;
   executor: string;
+  /**
+   * The model `REVIEW`/`SECURE_CHECK` run on. Blank (the default) makes the
+   * judge follow the executor, which is where those phases ran before the role
+   * existed (ADR-80).
+   */
+  judge?: string;
+  /**
+   * The thinking-effort id per role, when the chosen model accepts one (ADR-80).
+   *
+   * Kept next to the model rather than inside it so an unset effort simply means
+   * "the model's own default", which is what every runtime does when the field
+   * is absent.
+   */
+  reasoning?: Partial<Record<"thinker" | "executor" | "judge", string>>;
+  /**
+   * The runtime each role runs on, when it should differ from the run's own
+   * (ADR-80): `{ "judge": "claude" }`. Absent means every role uses the run's
+   * agent, which is how huginn behaved before the roles became a pair.
+   */
+  agents?: Partial<Record<"thinker" | "executor" | "judge", string>>;
   agent?: string;
   mode: "auto" | "supervised";
   /** Execution methodology (REQ-36 / ADR-35); undefined means the Huginn Cycle. */
@@ -55,6 +75,18 @@ export interface RunConfig {
   sandbox: boolean;
   /** Run the plan's `Verification:` commands before promoting an increment. */
   verify?: boolean;
+  /**
+   * Whether the thinker decides which declared-concurrent stages overlap
+   * (ADR-80). `false` keeps the profile's own policy, which is the behaviour a
+   * run had before the orchestrator existed.
+   */
+  orchestrate?: boolean;
+  /**
+   * The runtime each role runs on, when it should differ from the run's own
+   * (ADR-80). Absent entries use `agent`, which keeps a one-runtime setup
+   * byte-identical to before the roles became a pair.
+   */
+  roleAgents?: Partial<Record<"thinker" | "executor" | "judge", string>>;
 }
 
 /**
@@ -65,6 +97,18 @@ export interface RunConfig {
 export interface UserConfig {
   thinker?: string;
   executor?: string;
+  /** The role `REVIEW`/`SECURE_CHECK` run on; unset follows `executor` (ADR-80). */
+  judge?: string;
+  /**
+   * Per-role thinking effort: `{ "thinker": "high", "judge": "medium" }`.
+   *
+   * Only written when the picked model reported the levels; a value for a model
+   * that does not accept one is harmless (the driver drops it) but the pickers
+   * never offer it.
+   */
+  reasoning?: Partial<Record<"thinker" | "executor" | "judge", string>>;
+  /** Per-role runtime ids (ADR-80); unset roles use the run's own agent. */
+  agents?: Partial<Record<"thinker" | "executor" | "judge", string>>;
   agent?: string;
   mode?: "auto" | "supervised";
   profile?: ProfileName;
@@ -92,6 +136,7 @@ export interface UserConfig {
 export interface ModelSources {
   flagThinker?: string;
   flagExecutor?: string;
+  flagJudge?: string;
   flagAgent?: string;
   projectConfig?: UserConfig;
   userConfig?: UserConfig;
@@ -100,9 +145,16 @@ export interface ModelSources {
 
 export const DEFAULT_THINKER_MODEL = "anthropic/claude-opus-4-5";
 export const DEFAULT_EXECUTOR_MODEL = "opencode/gpt-5.1-codex";
+/**
+ * No judge default of its own (ADR-80): before the role existed, `REVIEW` ran on
+ * the executor, so an unset judge must keep meaning exactly that rather than
+ * silently switching a repository to a second paid model.
+ */
+export const DEFAULT_JUDGE_MODEL = "";
 
 export const ENV_THINKER_MODEL = "HUGINN_THINKER_MODEL";
 export const ENV_EXECUTOR_MODEL = "HUGINN_EXECUTOR_MODEL";
+export const ENV_JUDGE_MODEL = "HUGINN_JUDGE_MODEL";
 export const DEFAULT_AGENT = "opencode";
 export const ENV_AGENT = "HUGINN_AGENT";
 
@@ -126,6 +178,8 @@ export interface ResolvedModel {
 export interface ModelSourceDescriptions {
   thinker: ResolvedModel;
   executor: ResolvedModel;
+  /** Empty `value` + source `default` means "follow the executor" (ADR-80). */
+  judge: ResolvedModel;
 }
 
 /**
@@ -176,6 +230,13 @@ export function describeModelSources(sources: ModelSources): ModelSourceDescript
       env[ENV_EXECUTOR_MODEL],
       DEFAULT_EXECUTOR_MODEL,
     ),
+    judge: resolveModelWithSource(
+      sources.flagJudge,
+      sources.projectConfig?.judge,
+      sources.userConfig?.judge,
+      env[ENV_JUDGE_MODEL],
+      DEFAULT_JUDGE_MODEL,
+    ),
   };
 }
 
@@ -186,9 +247,15 @@ export function describeModelSources(sources: ModelSources): ModelSourceDescript
 export function resolveModelsFromConfig(sources: ModelSources): {
   thinker: string;
   executor: string;
+  /** Blank when unset, which makes `REVIEW` run on the executor (ADR-80). */
+  judge: string;
 } {
   const described = describeModelSources(sources);
-  return { thinker: described.thinker.value, executor: described.executor.value };
+  return {
+    thinker: described.thinker.value,
+    executor: described.executor.value,
+    judge: described.judge.value,
+  };
 }
 
 /** Absolute path of the project config file: `<project>/.huginn/config.json`. */
@@ -227,9 +294,45 @@ function sanitizeConfig(value: unknown, path: string): UserConfig {
       console.warn(`[huginn] config ${path}: refusing dangerous key "${key}"`);
       continue;
     }
-    if (key === "thinker" || key === "executor") {
+    if (key === "thinker" || key === "executor" || key === "judge") {
       if (typeof raw === "string") out[key] = raw;
       else console.warn(`[huginn] config ${path}: "${key}" must be a string; ignoring`);
+    } else if (key === "reasoning") {
+      // Per-role effort ids; an unknown role is dropped with a warning rather
+      // than silently stored where nothing reads it.
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const efforts: Record<string, string> = {};
+        for (const role of ["thinker", "executor", "judge"] as const) {
+          const value = (raw as Record<string, unknown>)[role];
+          if (typeof value === "string" && value.trim() !== "") efforts[role] = value.trim();
+          else if (value !== undefined)
+            console.warn(`[huginn] config ${path}: "reasoning.${role}" must be a non-empty string; ignoring`);
+        }
+        out.reasoning = efforts;
+      } else {
+        console.warn(`[huginn] config ${path}: "reasoning" must be an object keyed by role; ignoring`);
+      }
+    } else if (key === "agents") {
+      // The per-role runtime table (ADR-80). Validated here so a typo names the
+      // role it belongs to, and only accepted roles are stored.
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const roles: Record<string, string> = {};
+        for (const role of ["thinker", "executor", "judge"] as const) {
+          const value = (raw as Record<string, unknown>)[role];
+          if (value === undefined) continue;
+          const candidate = typeof value === "string" ? value.trim().toLowerCase() : "";
+          if (candidate === "") {
+            console.warn(`[huginn] config ${path}: "agents.${role}" must be a runtime id; ignoring`);
+            continue;
+          }
+          roles[role] = candidate;
+        }
+        out.agents = roles;
+      } else {
+        console.warn(
+          `[huginn] config ${path}: "agents" must be an object keyed by role; ignoring`,
+        );
+      }
     } else if (key === "agent") {
       const candidate = typeof raw === "string" ? raw.trim().toLowerCase() : "";
       // REMOVED first: an M4b-retired runtime (e.g. `kimi`) is still an
