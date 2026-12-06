@@ -9,6 +9,7 @@ import type { RuntimeEvent } from "../../../src/engine/agent/port";
 import { CycleEngine } from "../../../src/engine/cycle";
 import { LiveEngine } from "../../../src/engine/liveMode";
 import { createRuntimeSink } from "../../../src/engine/runtimeEvents";
+import { parseAuditGateVerdict } from "../../../src/engine/gate";
 import { events } from "../../../src/engine/engineEvents";
 import { git } from "../../../src/engine/diff";
 import type { RunConfig } from "../../../src/config";
@@ -901,6 +902,43 @@ describe("native runtime: a retried turn does not inherit the failed one", () =>
     // same poisoned tool result four times, failing with the SAME toolUseId.
     expect(seenMessageCounts.length).toBeGreaterThanOrEqual(3);
     expect(seenMessageCounts.every((count) => count === 1)).toBe(true);
+  }, 20_000);
+});
+
+
+describe("native runtime: a structured verdict reaches the gate it was written for", () => {
+  it("carries an Audit status marker so an audit gate can read it", async () => {
+    // Found live: a SECURE_CHECK answered `{"verdict":"pass"}` in the forced schema,
+    // and the run recorded it as BLOCKED. The gate reads `### Audit status:`; the
+    // native driver only appended a ```json block, so `parseAuditStatus` returned
+    // null and `gateDecision` failed closed. The structured answer is authoritative
+    // (verdict.ts says "the gate reads the tool call, not the paragraph"), so the
+    // report must state it in the marker the gate already understands.
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-gate-"));
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: new ScriptedModel([
+            { kind: "structured", value: { verdict: "pass", summary: "no findings", findings: [] } },
+          ]) as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    const session = await port.createSession({ title: "iter 1: SECURE_CHECK", directory: dir, model: "p/x" });
+    let text = "";
+    try {
+      text = (await session.prompt({ text: "audit it" })).text;
+    } finally {
+      await session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // The marker the gate parses must be present, and must say what the schema said.
+    expect(parseAuditGateVerdict(text)).toBe("pass");
   }, 20_000);
 });
 

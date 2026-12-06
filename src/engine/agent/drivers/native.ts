@@ -7,6 +7,7 @@ import type {
   RuntimeSessionOptions,
 } from "../port";
 import type { ModelCatalog, PromptResult } from "../types";
+import type { Verdict } from "../../types";
 import { resolveDatabasePath } from "@dahch/muninn";
 import type { BeforeToolCallEvent, InterventionHandler } from "@strands-agents/sdk";
 import { z } from "zod";
@@ -32,6 +33,7 @@ import {
   type ProviderSpec,
 } from "../native/provider";
 import { loadConfigLayers } from "../../../config.js";
+import { parseAuditGateVerdict } from "../../gate";
 import { buildMemoryBlock, normalizeStructuredVerdict, STRUCTURED_VERDICT_INSTRUCTION } from "../../verdict";
 import type { PhaseName } from "../../types";
 
@@ -57,6 +59,19 @@ import type { PhaseName } from "../../types";
  * `@strands-agents/sdk` is imported lazily, exactly like the other SDK drivers, so
  * a machine that never selects this runtime pays nothing for it at startup.
  */
+
+/**
+ * The glyph `### Audit status:` uses per verdict.
+ *
+ * Kept here rather than imported from the parser so the direction is explicit: the
+ * driver *emits* the marker, the gate *reads* it. Sharing the table with the reader
+ * would make a typo invisible to both.
+ */
+const AUDIT_STATUS_GLYPH: Partial<Record<Verdict, string>> = {
+  pass: "🟢 PASS",
+  warning: "🟡 WARNING",
+  blocked: "🔴 BLOCKED",
+};
 
 /** The capability set, declared rather than implied, and all of it true. */
 const CAPABILITIES: RuntimeCapabilities = {
@@ -854,10 +869,27 @@ export function createNativePort(
             // normalized block only when it is not, so the report a human reads and
             // the object the gate reads never disagree twice.
             const alreadyJson = structured !== null && body.includes(JSON.stringify(structured));
-            const finalText =
+            const withJson =
               structured && !alreadyJson
                 ? `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``
                 : body;
+            // A gated phase must carry the marker its gate parses.
+            //
+            // The schema is the authoritative answer — `STRUCTURED_VERDICT_INSTRUCTION`
+            // says the gate reads the tool call, not the paragraph — but
+            // `parseAuditStatus` looks for `### Audit status:`, and a model that
+            // answered only through the tool calls writes no prose at all. Found
+            // live: a SECURE_CHECK returned `{"verdict":"pass"}` and the run recorded
+            // it BLOCKED, because the marker was absent and the gate fails closed.
+            //
+            // Emitting the marker is not a second opinion: it is the same normalized
+            // verdict, stated in the one form `gateDecision` already understands, so
+            // the report and the gate cannot disagree.
+            const marker = structured ? AUDIT_STATUS_GLYPH[structured.verdict] : undefined;
+            const finalText =
+              structured && marker && gatePhase && parseAuditGateVerdict(withJson) !== structured.verdict
+                ? `${withJson}\n\n### Audit status: ${marker}\n`
+                : withJson;
 
             const promptResult: PromptResult = {
               messageId: `${state.id}:${Date.now() - startedAt}`,
