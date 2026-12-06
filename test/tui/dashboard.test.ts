@@ -887,6 +887,44 @@ describe("run dashboard controls", () => {
     for (const phase of done) expect(output).toContain(phase);
     expect(output).not.toContain("0%");
   });
+
+  it("keeps the finished phases marked after iterationStart on a resumed run", async () => {
+    // `iterationStart` fires on the resumed iteration too, and its handler used to
+    // reset the phase map unconditionally — erasing exactly what the initial state
+    // had just seeded. Every finished step went unmarked again and the bar fell
+    // back to 0%, which is the bug a user sees on every resume.
+    const at = new Date("2026-12-06T21:00:00Z").toISOString();
+    const done = ["EXECUTE", "VERIFY", "TEST_MODULE"];
+    const history = done.map((phase) => ({
+      iteration: 1,
+      phase,
+      attempt: 1,
+      verdict: "pass" as const,
+      model: "a/b",
+      sessionId: "s",
+      messageId: "m",
+      summary: "done",
+      startedAt: at,
+      finishedAt: at,
+    }));
+    const engine = createEngine({
+      getState: () => ({ currentIteration: 1, currentPhase: "VALIDATE_STEP", history }),
+    });
+    const harness = await mountRun(engine);
+    // The engine announces the resumed iteration, exactly as a real run does.
+    events.emit("iterationStart", {
+      iteration: 1,
+      totalIterations: 1,
+      title: "Guard Odrerir license metadata",
+    });
+    await tick(120);
+    harness.unmount();
+
+    const output = harness.output();
+    // The completed phases are still marked, and the bar still counts them.
+    for (const phase of done) expect(output).toContain(phase);
+    expect(output).not.toContain("0%");
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {

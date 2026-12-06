@@ -391,7 +391,12 @@ export function Dashboard({
           totalIterations: e.totalIterations,
           iterationTitle: e.title,
           iterationModules: e.modules ?? [],
-          phases: {},
+          // Re-seed instead of clearing. `iterationStart` fires on the resumed
+          // iteration too, so an unconditional `phases: {}` used to erase exactly
+          // what the initial state had just seeded — the steps that finished before
+          // the resume went unmarked again and the bar fell back to 0%. A *new*
+          // iteration clears, because none of its phases have run yet.
+          phases: seedPhases(engine.getState().history, e.iteration),
         }));
       }),
       events.on("phaseStart", (e) => {
