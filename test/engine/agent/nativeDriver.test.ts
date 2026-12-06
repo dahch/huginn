@@ -757,9 +757,13 @@ describe("native runtime: a phase reports what it is doing while it does it", ()
       },
     );
 
-    // The console path, end to end: driver → sink → the event the panel listens to.
+    // The console path, end to end: driver → sink → the two surfaces it feeds.
+    // The panel (`phaseStream`) now carries only the phase's own prose; the calls
+    // go to the log tail, which already timestamps them.
     const streamed: string[] = [];
+    const logged: string[] = [];
     const off = events.on("phaseStream", (event) => streamed.push(event.text));
+    const offLog = events.on("log", (event) => logged.push(event.message));
     try {
       const session = await port.createSession({
         title: "iter 1: EXECUTE",
@@ -774,15 +778,17 @@ describe("native runtime: a phase reports what it is doing while it does it", ()
       }
     } finally {
       off();
+      offLog();
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // The call is announced *and* closed, with its detail, before the prose.
-    const joined = streamed.join("");
-    expect(joined).toContain("⚡ [tool: read_file] src/a.ts");
-    expect(joined).toContain("✓ [tool: read_file] completed");
-    expect(joined).toContain("done reading");
-    expect(joined.indexOf("read_file")).toBeLessThan(joined.indexOf("done reading"));
+    // The call is announced, with its detail, in the LOG…
+    const logText = logged.join("\n");
+    expect(logText).toContain("⚡ [tool: read_file] src/a.ts");
+    // …and the panel keeps what only it can show: the phase's prose.
+    const panel = streamed.join("");
+    expect(panel).toContain("done reading");
+    expect(panel).not.toContain("tool: read_file");
   }, 20_000);
 });
 
@@ -838,6 +844,63 @@ describe("native runtime: prose blocks do not run together", () => {
     expect(prose).toContain("Now I'll make the change.");
     expect(prose).not.toContain("files.Now");
     expect(prose).toMatch(/files\.[\s\S]*\n\n[\s\S]*Now/);
+  }, 20_000);
+});
+
+
+describe("native runtime: a retried turn does not inherit the failed one", () => {
+  it("starts each prompt with a clean conversation", async () => {
+    // Found live: a REVIEW that hit an empty tool result retried four times and
+    // every attempt failed with the SAME toolUseId, because the SDK Agent
+    // accumulates `messages` across stream() calls and the driver kept the same
+    // agent for the session. The engine retries inside one session, and this
+    // driver declares `sessionHistory: false` — a phase is one self-contained
+    // prompt, so a retry must not replay the previous attempt.
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-retry-"));
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;");
+    const seenMessageCounts: number[] = [];
+    // One text turn per prompt keeps the two openings aligned: with a tool turn the
+    // first prompt makes two model calls and the second makes one, which would
+    // compare a turn's second call against its first.
+    // Three plain turns. `ScriptedModel` repeats its last turn past the script, so
+    // every prompt resolves and the sequence below is purely about the history the
+    // driver hands the model.
+    const model = new ScriptedModel([{ kind: "text", text: "an attempt" }]);
+    // One model call per scripted turn, so the counts below are per turn: the
+    // first is turn 1's opening history, the second is turn 2's.
+    const originalStream = model.stream.bind(model);
+    model.stream = ((messages: never, options?: never) => {
+      seenMessageCounts.push((messages as unknown as unknown[]).length);
+      return originalStream(messages, options);
+    }) as typeof model.stream;
+
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: model as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    const session = await port.createSession({ title: "iter 1: REVIEW", directory: dir, model: "p/x" });
+    try {
+      for (const turn of ["first", "second", "third"]) {
+        await session.prompt({ text: turn }).catch(() => undefined);
+      }
+    } finally {
+      await session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Every turn starts from a one-message baseline. Without the reset the history
+    // accumulates as 1, 1, 2, 2, 3, 3 … — which is how the live REVIEW replayed the
+    // same poisoned tool result four times, failing with the SAME toolUseId.
+    expect(seenMessageCounts.length).toBeGreaterThanOrEqual(3);
+    expect(seenMessageCounts.every((count) => count === 1)).toBe(true);
   }, 20_000);
 });
 

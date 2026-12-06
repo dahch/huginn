@@ -729,6 +729,18 @@ export function createNativePort(
           const prompt = memory ? `${memory.text}\n\n${text}` : text;
 
           try {
+            // Each turn starts a **fresh** conversation on this one agent.
+            //
+            // The engine opens one session per phase and retries inside it, and this
+            // driver declares `sessionHistory: false` for exactly that reason: huginn
+            // is the journal, a phase is one self-contained prompt. The SDK's Agent,
+            // however, accumulates `messages` across `stream()` calls, so a retry used
+            // to replay the previous attempt's assistant turn and its tool results.
+            // Reproduced live: a REVIEW that failed on an empty tool result retried
+            // four times and every attempt failed with the SAME `toolUseId`, because
+            // the poisoned history never went away.
+            if (agent.messages.length > 0) agent.messages = [];
+
             // `stream()` rather than `invoke()`: the driver claims `streaming`, and
             // a claim that is not exercised is a lie the conformance suite catches.
             // Only text deltas are forwarded; tool calls reach the console through
