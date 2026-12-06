@@ -497,7 +497,11 @@ describe("CycleEngine run loop", () => {
     }
 
     const exe = engine.getState().history.find((h) => h.phase === "EXECUTE");
-    expect(exe?.verdict).toBe("blocked");
+    // The phase THREW — no gate ran — so it records an error, not a verdict. It used
+    // to say `blocked`, which invented a judgment out of a runtime failure and, with
+    // retries, produced four identical "blocked" entries from one failing call.
+    expect(exe?.verdict).toBeUndefined();
+    expect(exe?.summary).toMatch(/errored/);
     expect(exe?.summary).not.toBe("");
   });
 
@@ -1622,4 +1626,30 @@ describe("COMMIT_ALL mode", () => {
     expect(outcome.reason).toBe("completed");
     expect(prompts.some((p) => p.includes("atomic commits"))).toBe(true);
   });
+
+  it("stops retrying a phase that fails the same way twice", async () => {
+    // Found live: four REVIEW attempts 30 ms apart, all "Tool result has empty
+    // content". The retry budget is for a transient provider fault; an error that
+    // reproduces in milliseconds only multiplies failure entries and billed calls.
+    let calls = 0;
+    const client = makeClient(async () => {
+      calls += 1;
+      throw new Error("Tool result has empty content");
+    });
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ maxRetries: 4, onlyPhase: "TEST_MODULE" }),
+      client,
+      plan: makePlan(),
+    });
+    const off = events.on("decision", () => engine.resolveDecision("abort"));
+    try {
+      await engine.run();
+    } finally {
+      off();
+    }
+
+    // Two attempts, not five: the second proved the failure is deterministic.
+    expect(calls).toBe(2);
+  }, 20_000);
 });

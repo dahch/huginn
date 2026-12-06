@@ -865,14 +865,19 @@ export function createNativePort(
 
             const structured = normalizeStructuredVerdict(result.structuredOutput);
             // `AgentResult.toString()` already serialises `structuredOutput`, so the
-            // JSON is in the body when the model called the tool. Append the
-            // normalized block only when it is not, so the report a human reads and
-            // the object the gate reads never disagree twice.
-            const alreadyJson = structured !== null && body.includes(JSON.stringify(structured));
+            // raw JSON is in the body whenever the model called the tool. That raw
+            // copy is the one that can CONTRADICT the gate: it says `"verdict":"pass"`
+            // while `normalizeStructuredVerdict` escalated it to `warning`, and the
+            // report then carried both — two JSONs disagreeing with each other and a
+            // marker disagreeing with the first. Replace the raw copy with the
+            // normalized one so the report states one verdict, the one the gate uses.
+            const rawJson = structured ? JSON.stringify(result.structuredOutput) : undefined;
             const withJson =
-              structured && !alreadyJson
-                ? `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``
-                : body;
+              structured === null
+                ? body
+                : rawJson !== undefined && body.includes(rawJson)
+                  ? body.split(rawJson).join(JSON.stringify(structured))
+                  : `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``;
             // A gated phase must carry the marker its gate parses.
             //
             // The schema is the authoritative answer — `STRUCTURED_VERDICT_INSTRUCTION`
@@ -895,11 +900,19 @@ export function createNativePort(
             // prose. The result looked arbitrary from outside: a report whose first
             // line said `"verdict":"pass"` and ended on a green-looking summary was
             // recorded WARNING, with nothing on screen explaining the escalation.
+            // Read the escalation from the RAW answer, not the normalized report: the
+            // report has already been rewritten to say `warning`, so looking for
+            // `"pass"` in it would never match and the explanation would never print.
+            const rawVerdict = structured
+              ? String((result.structuredOutput as { verdict?: unknown } | undefined)?.verdict ?? "")
+                  .trim()
+                  .toLowerCase()
+              : "";
             const escalated =
-              structured &&
+              structured !== null &&
               structured.findings.length > 0 &&
               structured.verdict === "warning" &&
-              /"verdict"\s*:\s*"pass"/.test(withJson);
+              rawVerdict === "pass";
             // Careful with the heading: `parseAuditStatus` reads the FIRST
             // `### Audit status:` line it finds, so the explanation must not start
             // another one — that would make the parser read two markers and pick the

@@ -329,6 +329,13 @@ function pipelineFor(
 }
 
 const PAUSE_POLL_MS = 200;
+/**
+ * How long to wait before re-running a phase that THREW, multiplied by the attempt
+ * number. A transient provider fault deserves a second chance; it does not deserve
+ * four attempts in 90 ms, which is what the retry loop used to spend (the failure is
+ * deterministic in that case, and the loop now stops early anyway).
+ */
+const RETRY_BACKOFF_MS = 750;
 const SUMMARY_MAX_LENGTH = 300;
 const MAX_JUDGE_ACTION_ITEMS = 8;
 
@@ -2096,6 +2103,7 @@ export class CycleEngine {
       const model = this.modelFor(step);
 
       let result: GatedPhaseResult;
+      let firstFailure: string | undefined;
       try {
         result = await this.runOnce(step, ctx, sessionId, iteration, curAttempt, model);
       } catch (err) {
@@ -2109,8 +2117,30 @@ export class CycleEngine {
           timestamp: new Date().toISOString(),
         });
         this.recordError(iteration.index, step, curAttempt, sessionId, formatModel(model), msg);
+        if (firstFailure === undefined) firstFailure = msg;
         this.persist();
-        if (attemptRun < this.cfg.maxRetries) continue;
+        // A deterministic failure is not a transient one.
+        //
+        // Found live: four REVIEW attempts 30 ms apart, each failing with the same
+        // "Tool result … has empty content". The retry budget exists for a provider
+        // stall, a timeout or a 5xx — something a second attempt could survive — and
+        // spending it on an error that reproduces in milliseconds only multiplies the
+        // failure entries and the billed calls. The backoff starts here and doubles,
+        // so a transient fault still gets its retries while a repeatable one surfaces
+        // to the human after the first repeat instead of after the fourth.
+        if (attemptRun >= 1 && msg === firstFailure) {
+          events.emit("log", {
+            level: "warn",
+            message:
+              `[${step.phase}] the same failure repeated on attempt ${curAttempt}; stopping the retries — this is deterministic, not transient`,
+            timestamp: new Date().toISOString(),
+          });
+          attemptRun = this.cfg.maxRetries;
+        }
+        if (attemptRun < this.cfg.maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS * (attemptRun + 1)));
+          continue;
+        }
         const decision = await this.requestDecision({
           id: crypto.randomUUID(),
           kind: "gate-blocked",
@@ -3001,7 +3031,11 @@ export class CycleEngine {
       iteration,
       phase: step.phase,
       attempt,
-      verdict: "blocked",
+      // A phase that THREW produced no verdict: no gate ran, nobody judged the
+      // increment. Recording `blocked` invented four identical judgments out of one
+      // failing call (found live: four REVIEW "blocked" attempts 30 ms apart, when
+      // the phase was failing before it ever reached the model). The history now
+      // says what happened — an error — and the verdict stays absent.
       model,
       sessionId,
       messageId: "",
