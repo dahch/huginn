@@ -969,6 +969,7 @@ function HeaderCard({
           {cell.model}
           {cell.effort ? ` · ${cell.effort}` : null}
           {cell.sharedWith ? ` · ${cell.sharedWith}` : null}
+          {cell.sharedEffort ? ` · ${cell.sharedEffort}` : null}
         </Text>
       </React.Fragment>
     )),

@@ -329,6 +329,25 @@ describe("headerRoleCells (ADR-80)", () => {
     expect(cells.filter((cell) => cell.model === "b/executor")).toHaveLength(1);
   });
 
+  it("keeps the judge's own effort when it shares the executor's model", () => {
+    // Found live: with `judge` equal to `executor` the row showed only
+    // `thinker · executor`, so a judge configured at `medium` looked like it ran at
+    // the executor's `low`, or did not exist at all. A shared MODEL is not a
+    // shared decision (ADR-80): the role keeps its own thinking level.
+    const cells = headerRoleCells(
+      [
+        { role: "thinker", model: "m", effort: "high" },
+        { role: "executor", model: "m", effort: "low" },
+        { role: "judge", model: "m", effort: "medium", inherits: true },
+      ],
+      120,
+    );
+    expect(cells).toHaveLength(2);
+    expect(cells[1]!.effort).toBe("low");
+    expect(cells[1]!.sharedWith).toBe("judge");
+    expect(cells[1]!.sharedEffort).toBe("medium");
+  });
+
   it("drops a role that does not fit instead of wrapping or claiming columns", () => {
     const roles = [
       { role: "thinker" as const, model: "anthropic/claude-opus-4-5" },

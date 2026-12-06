@@ -61,6 +61,12 @@ export interface HeaderRoleCell {
    * the executor"). Rendered after the model id and effort.
    */
   sharedWith?: HeaderRoleInput["role"];
+  /**
+   * The thinking level of that sharing role, when it has one of its own. A shared
+   * model does not mean a shared decision: the judge runs at the level the user
+   * chose for the judge.
+   */
+  sharedEffort?: string;
 }
 
 /** The narrowest a painted id may get before the role is dropped instead. */
@@ -85,16 +91,25 @@ export function headerRoleCells(
     const label = `${entry.role}: `;
     if (value === "") continue;
     if (entry.inherits) {
-      // `executor: m · judge` — the role name only, no second copy of the id.
-      // The marker rides at the END of the previous cell (after its model id and
-      // any effort), so it reads as "this model is also the judge". It lives in
-      // `sharedWith`, not in `label`: folding it into the label put it BEFORE
-      // the id and painted `executor: · judgem`.
+      // `executor: m · low · judge · medium` — the role name instead of a second
+      // copy of the id, but **its effort still travels**: the judge is a role with
+      // its own thinking level (ADR-80), and dropping it made a judge configured at
+      // `medium` look like it ran at the executor's `low`. Only the model id is
+      // shared, not the decision.
+      //
+      // The marker rides at the END of the previous cell, after its model and its
+      // own effort. It lives in `sharedWith`, not in `label`: folding it into the
+      // label put it BEFORE the id and painted `executor: · judgem`.
       const previous = cells[cells.length - 1];
       if (!previous) continue;
-      const marker = ` · ${entry.role}`;
+      const effortText = entry.effort === undefined ? "" : headerValue(entry.effort, Infinity);
+      const effort = effortText === "" ? undefined : effortText;
+      const marker = ` · ${entry.role}${effort ? ` · ${effort}` : ""}`;
       if (left < marker.length) break;
       previous.sharedWith = entry.role;
+      // A role that shares a model but not a level is two facts, so the cell keeps
+      // both: the executor's level stays, and the judge's is named beside it.
+      if (effort) previous.sharedEffort = effort;
       left -= marker.length;
       continue;
     }
