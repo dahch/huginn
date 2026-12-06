@@ -5,6 +5,8 @@ import type { RuntimeCapabilities, RuntimeId, RuntimePort } from "../../src/engi
 const CAPS: RuntimeCapabilities = {
   inProcess: true, structuredEvents: false, streaming: false, permissions: "none",
   sessionHistory: true, sessionResume: false, modelCatalog: "dynamic",
+  // A bridged legacy runtime has no effort control to forward (ADR-80).
+  reasoningEffort: false,
   structuredOutput: false, usageCost: false, mcpListing: false, interrupt: true,
   filesystemIsolation: "worktree",
 };

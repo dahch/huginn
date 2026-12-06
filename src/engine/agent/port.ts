@@ -42,6 +42,14 @@ export interface RuntimeCapabilities {
   readonly sessionResume: boolean;
   /** `dynamic` — the driver can enumerate or be asked for its catalog. */
   readonly modelCatalog: "none" | "static" | "dynamic";
+  /**
+   * The driver accepts a thinking-effort setting per prompt (ADR-80).
+   *
+   * Declared here rather than inferred, for the same reason `streaming` is: the
+   * picker must not offer a control the driver would silently drop, and a driver
+   * that cannot honour it must leave it false and say so.
+   */
+  readonly reasoningEffort: boolean;
   /** The driver can return a schema-validated JSON answer. */
   readonly structuredOutput: boolean;
   /** The driver reports token usage or cost. */
@@ -153,6 +161,15 @@ export interface RuntimeSessionOptions {
   readonly title: string;
   readonly directory?: string;
   readonly model?: string;
+  /**
+   * The thinking effort the caller picked for this role (ADR-80).
+   *
+   * Optional and verbatim: a driver that cannot honour it leaves
+   * `capabilities.reasoningEffort` false and ignores the field, and one that can
+   * maps it to its provider's own knob. An unknown level is dropped rather than
+   * failing the turn — a stale config must not make a model unbuildable.
+   */
+  readonly reasoning?: string;
   /** The opencode built-in agent that must service the turn (the only one the engine sends). */
   readonly agent?: "build";
   /** The run's `--permissions` mode, for drivers that can wire it to the CLI. */
@@ -172,6 +189,13 @@ export interface RuntimeSessionOptions {
 export interface RuntimePromptRequest {
   readonly text: string;
   readonly model?: string;
+  /**
+   * Per-turn thinking effort, when the driver supports it (ADR-80).
+   *
+   * A driver that claims `capabilities.reasoningEffort` must forward it; one that
+   * does not must leave it unused rather than guess a provider field.
+   */
+  readonly reasoning?: string;
   /** The opencode built-in agent that services this turn; other drivers ignore it. */
   readonly agent?: "build";
   readonly timeoutMs?: number;

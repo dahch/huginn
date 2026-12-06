@@ -23,6 +23,7 @@ import {
   explainModelReference,
   nativeCatalog,
   normalizeProviderConfig,
+  reasoningRequestFields,
   resolveModelReference,
   resolveProvider,
   splitModelReference,
@@ -70,6 +71,8 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: false,
   sessionResume: false,
   modelCatalog: "static",
+  // Declared once the effort reaches the model: see `nativeReasoningEffort`.
+  reasoningEffort: true,
   structuredOutput: true,
   usageCost: true,
   mcpListing: false,
@@ -159,7 +162,13 @@ interface NativeSessionState {
 export async function buildModel(
   reference: string,
   env: Record<string, string | undefined> = process.env,
-  options: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number } = {},
+  options: {
+    providers?: ProviderConfigMap;
+    homeDir?: string;
+    contextWindow?: number;
+    /** The thinking effort the caller picked, when the model accepts one (ADR-80). */
+    reasoning?: string;
+  } = {},
 ): Promise<{ ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }> {
   const resolution = resolveModelReference(reference, env);
   if (!resolution.ok) return { ok: false, reason: resolution.reason };
@@ -174,6 +183,12 @@ export async function buildModel(
   // its context manager sizes the window instead of assuming a default: the
   // difference between keeping a 128k prompt and truncating it to 40k.
   const window = options.contextWindow;
+  // The effort reaches the request as the provider's own field. A level this
+  // provider does not document becomes `{}` — the request is unchanged, which is
+  // the honest outcome of asking a model for something it never advertised.
+  const reasoningParams = reasoningRequestFields(provider.kind, options.reasoning);
+  const reasoningFields =
+    Object.keys(reasoningParams).length > 0 ? { params: reasoningParams } : {};
 
   switch (provider.kind) {
     case "anthropic": {
@@ -186,6 +201,7 @@ export async function buildModel(
           modelId: parts.model,
           ...(apiKey ? { apiKey } : {}),
           ...(window ? { contextWindowLimit: window } : {}),
+          ...reasoningFields,
         }),
       };
     }
@@ -204,6 +220,7 @@ export async function buildModel(
           ...(apiKey ? { apiKey } : { apiKey: "not-needed" }),
           ...(baseURL ? { clientConfig: { baseURL } } : {}),
           ...(window ? { contextWindowLimit: window } : {}),
+          ...reasoningFields,
         }),
       };
     }
@@ -394,7 +411,12 @@ export function createNativePort(
     /** Test seam: build the model without touching a provider. */
     buildModel?: (
       reference: string,
-      options?: { providers?: ProviderConfigMap; homeDir?: string; contextWindow?: number },
+      options?: {
+        providers?: ProviderConfigMap;
+        homeDir?: string;
+        contextWindow?: number;
+        reasoning?: string;
+      },
     ) => Promise<
       { ok: true; model: unknown; provider: ProviderSpec; modelId: string } | { ok: false; reason: string }
     >;
@@ -412,19 +434,22 @@ export function createNativePort(
    * read, so the window the UI reports and the window the loop uses cannot disagree
    * — which is the whole point of capturing it from the endpoint.
    */
-  const build =
-    deps.buildModel ??
-    ((reference: string) => {
-      const contextWindow = contextWindowFor(reference, env, {
-        ...(providers ? { config: providers } : {}),
-        homeDir,
-      });
-      return buildModel(reference, env, {
-        ...(providers ? { providers } : {}),
-        homeDir,
-        ...(contextWindow !== undefined ? { contextWindow } : {}),
-      });
+  const build = (reference: string, reasoning?: string) => {
+    const contextWindow = contextWindowFor(reference, env, {
+      ...(providers ? { config: providers } : {}),
+      homeDir,
     });
+    const options = {
+      ...(providers ? { providers } : {}),
+      homeDir,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(reasoning ? { reasoning } : {}),
+    };
+    // The test seam takes the same option bag as the real builder, so a test can
+    // assert what the driver resolves (provider, window, effort) without an
+    // endpoint.
+    return deps.buildModel ? deps.buildModel(reference, options) : buildModel(reference, env, options);
+  };
 
   return {
     id: "native",
@@ -485,10 +510,7 @@ export function createNativePort(
           'the native runtime needs an explicit model: pass --thinker/--executor (for example "ollama/llama3.3") or set one in the config',
         );
       }
-      const built = await build(reference, {
-        ...(providers ? { providers } : {}),
-        homeDir,
-      });
+      const built = await build(reference, sessionOptions.reasoning);
       if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
 
       // The ONE place the SDK is loaded. Everything above this line runs on a
@@ -621,9 +643,19 @@ export function createNativePort(
               const event = next.value;
               if (event.type === "modelStreamUpdateEvent") {
                 const inner = event.event;
-                if (inner.type === "modelContentBlockDeltaEvent" && inner.delta.type === "textDelta") {
-                  sentText = true;
-                  sessionOptions.sink?.({ type: "text", text: inner.delta.text });
+                if (inner.type === "modelContentBlockDeltaEvent") {
+                  if (inner.delta.type === "textDelta") {
+                    sentText = true;
+                    sessionOptions.sink?.({ type: "text", text: inner.delta.text });
+                  } else if (inner.delta.type === "reasoningContentDelta") {
+                    // The thinking a model emits *before* its answer. The port has
+                    // carried a `reasoning` event since the opencode driver landed
+                    // and this driver never emitted one, so a reasoning model
+                    // looked silent until its first token of prose (ADR-80).
+                    // Signature and redacted blocks are not text and are skipped.
+                    const thought = inner.delta.text;
+                    if (thought) sessionOptions.sink?.({ type: "reasoning", text: thought });
+                  }
                 }
               }
             }

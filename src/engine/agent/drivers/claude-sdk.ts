@@ -52,6 +52,8 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: true,
   sessionResume: false,
   modelCatalog: "none",
+  // The SDK exposes no reasoning-effort control on the query options it takes.
+  reasoningEffort: false,
   structuredOutput: false,
   // Reported by the SDK, but forwarding it would emit a structured `usage` event
   // a non-structured driver may not produce; it stays false until events land.

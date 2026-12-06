@@ -38,7 +38,32 @@ export interface CodexSdkAdapter {
     model?: string;
     workingDirectory?: string;
     permissions?: "auto" | "ask" | "deny";
+    /**
+     * The thinking effort the caller picked (ADR-80). Codex takes it as a thread
+     * option, so it is fixed at thread start exactly like the model is.
+     */
+    reasoning?: string;
   }): Promise<CodexThreadHandle>;
+}
+
+/**
+ * The effort levels this driver forwards, as the SDK spells them.
+ *
+ * Kept as a filter rather than passed through: the SDK's own union is wider
+ * (`minimal`…`persistent`) and an id it does not know is a failed thread start.
+ */
+const CODEX_REASONING_EFFORTS: ReadonlySet<string> = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+/** The effort to send, or `undefined` when the SDK would not accept it. */
+function codexReasoning(reasoning: string | undefined): string | undefined {
+  const level = reasoning?.trim().toLowerCase();
+  return level && CODEX_REASONING_EFFORTS.has(level) ? level : undefined;
 }
 
 const CAPABILITIES: RuntimeCapabilities = {
@@ -54,6 +79,8 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: true,
   sessionResume: false,
   modelCatalog: "none",
+  // `reasoningEffort` is a thread option the SDK accepts; it is wired per session.
+  reasoningEffort: true,
   structuredOutput: false,
   usageCost: false,
   mcpListing: false,
@@ -124,6 +151,7 @@ export function createCodexSdkPort(adapter: CodexSdkAdapter = createDefaultCodex
         model: options.model,
         workingDirectory: options.directory,
         permissions: options.permissions,
+        ...(options.reasoning ? { reasoning: options.reasoning } : {}),
       });
       let threadModel = options.model;
       const sink = options.sink;
@@ -139,13 +167,17 @@ export function createCodexSdkPort(adapter: CodexSdkAdapter = createDefaultCodex
             // The SDK fixes the model when the thread starts, so a per-turn
             // switch needs a new thread. It drops the conversation, which is the
             // honest trade: huginn rotates a session per phase anyway.
-            if (request.model && request.model !== threadModel) {
+            if (
+              (request.model && request.model !== threadModel) ||
+              (request.reasoning && request.reasoning !== options.reasoning)
+            ) {
               thread = await adapter.startThread({
-                model: request.model,
+                model: request.model ?? threadModel,
                 workingDirectory: options.directory,
                 permissions: options.permissions,
+                ...(request.reasoning ? { reasoning: request.reasoning } : {}),
               });
-              threadModel = request.model;
+              threadModel = request.model ?? threadModel;
             }
             const controller = new AbortController();
             if (request.timeoutMs && request.timeoutMs > 0) {
@@ -195,12 +227,14 @@ export function createDefaultCodexAdapter(): CodexSdkAdapter {
       new Codex();
     },
 
-    async startThread({ model, workingDirectory, permissions }) {
+    async startThread({ model, workingDirectory, permissions, reasoning }) {
       const { Codex } = await sdk();
       const codex = new Codex();
+      const effort = codexReasoning(reasoning);
       const thread = codex.startThread({
         ...(model ? { model } : {}),
         ...(workingDirectory ? { workingDirectory } : {}),
+        ...(effort ? { modelReasoningEffort: effort as never } : {}),
         approvalPolicy: codexApprovalPolicy(permissions),
       });
       return {

@@ -113,6 +113,7 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: true,
   sessionResume: false,
   modelCatalog: "dynamic",
+  reasoningEffort: false,
   structuredOutput: false,
   // `AgentSession.getSessionStats()` exposes billed input/output tokens and cost.
   usageCost: true,

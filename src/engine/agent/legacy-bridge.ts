@@ -38,6 +38,8 @@ export function legacyCapabilities(runtime: IAgentRuntime): RuntimeCapabilities 
     sessionHistory: runtime.sessionHistory === true,
     sessionResume: false,
     modelCatalog: "dynamic",
+    // A bridged legacy runtime has no effort control to forward.
+    reasoningEffort: false,
     structuredOutput: false,
     usageCost: false,
     mcpListing: typeof runtime.listMcpServers === "function",

@@ -509,6 +509,66 @@ export interface DiscoveredModel {
  * gateway is known to send is accepted — and nothing is guessed: an entry with none
  * of them reports `undefined`, and the caller says so.
  */
+/**
+ * The thinking-effort levels this build can actually honour (ADR-80).
+ *
+ * Deliberately a closed list of the ids the OpenAI and Anthropic wire formats
+ * document, not a free-form string: a level a provider would reject is not a
+ * feature, it is a failed request. `undefined` at the call site means the model
+ * exposes no effort control, which is what the picker renders.
+ */
+export const NATIVE_REASONING_EFFORTS: readonly string[] = ["low", "medium", "high"];
+
+/**
+ * Which models accept an effort setting, and through which knob.
+ *
+ * Only the two formats with a documented, stable field are listed. A Google or
+ * Bedrock model is left out on purpose: guessing a field name there would turn a
+ * config line into a 400 at the first turn, and "the endpoint did not accept it"
+ * is worse than "huginn does not offer it for this model".
+ */
+export function reasoningEffortsFor(
+  providerKind: ProviderSpec["kind"],
+  modelId: string,
+): string[] | undefined {
+  if (providerKind === "openai" || providerKind === "anthropic") {
+    // A model id that names an embedding or an audio model takes no effort
+    // parameter; listing it would offer a control the endpoint rejects.
+    if (/embed|whisper|tts|dall-e/i.test(modelId)) return undefined;
+    return [...NATIVE_REASONING_EFFORTS];
+  }
+  return undefined;
+}
+
+/**
+ * The provider-specific request fields for an effort level.
+ *
+ * Returns `{}` for an unknown level rather than throwing: an effort that came
+ * from a stale config file must not make the model unbuildable, and the caller
+ * logs the drop.
+ */
+export function reasoningRequestFields(
+  providerKind: ProviderSpec["kind"],
+  effort: string | undefined,
+): Record<string, unknown> {
+  if (!effort) return {};
+  const level = effort.trim().toLowerCase();
+  if (!NATIVE_REASONING_EFFORTS.includes(level)) return {};
+  if (providerKind === "openai") {
+    // Chat Completions documents `reasoning_effort` for the reasoning models and
+    // ignores it elsewhere, which is why it is passed as a param and not as a
+    // top-level field: a compatible endpoint that does not know it drops it.
+    return { reasoning_effort: level };
+  }
+  if (providerKind === "anthropic") {
+    // Anthropic's knob is a token budget, not a name; the mapping is huginn's,
+    // stated here so the picker's three levels have one meaning everywhere.
+    const budget = level === "low" ? 2_048 : level === "medium" ? 6_144 : 12_288;
+    return { thinking: { type: "enabled", budget_tokens: budget } };
+  }
+  return {};
+}
+
 function contextWindowOf(entry: Record<string, unknown>): number | undefined {
   const direct = [
     "context_length",
@@ -690,24 +750,28 @@ export function nativeCatalog(
       // used, because a gateway that serves a model without saying how large its
       // window is leaves the operator as the only source of that fact.
       const contextWindow = entry.contextWindow ?? declaredContextWindow(spec, entry.id, options, env);
+      const efforts = reasoningEffortsFor(spec.kind, entry.id);
       byId.set(`${spec.id}/${entry.id}`, {
         id: `${spec.id}/${entry.id}`,
         name: entry.name ?? entry.id,
         provider: spec.id,
         description: spec.configured ? `${spec.label} at ${baseUrlFor(spec, env)}` : spec.label,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(efforts ? { reasoningEfforts: efforts } : {}),
       });
     }
     for (const model of spec.models) {
       const id = `${spec.id}/${model}`;
       if (byId.has(id)) continue;
       const contextWindow = declaredContextWindow(spec, model, options, env);
+      const efforts = reasoningEffortsFor(spec.kind, model);
       byId.set(id, {
         id,
         name: model,
         provider: spec.id,
         description: spec.baseUrl ? `${spec.label} at ${baseUrlFor(spec, env)}` : spec.label,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(efforts ? { reasoningEfforts: efforts } : {}),
       });
     }
     models.push(...byId.values());

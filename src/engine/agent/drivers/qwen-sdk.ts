@@ -48,6 +48,7 @@ const CAPABILITIES: RuntimeCapabilities = {
   sessionHistory: true,
   sessionResume: false,
   modelCatalog: "none",
+  reasoningEffort: false,
   structuredOutput: false,
   usageCost: false,
   mcpListing: false,
