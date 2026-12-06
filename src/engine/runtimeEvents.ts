@@ -54,19 +54,25 @@ export function createRuntimeSink(options: RuntimeSinkOptions): EventSink {
             events.emit("phaseStream", { text: `💭 ${sanitizeTerminalText(event.text)}` });
           }
           break;
+        // Tool activity goes to the LOG tail only, never to the output panel.
+        //
+        // The panel is the phase's own voice — its prose and its thinking — and a
+        // phase that reads ten files used to interleave twenty lines of
+        // `⚡ [tool: …]` / `✓ [tool: …]` through it, burying the reasoning it was
+        // there to show. The log tail already carries every call, in order and
+        // timestamped, so the panel keeps only what is not repeated elsewhere
+        // (ADR-73's one-home-per-fact rule).
         case "tool.start": {
           const name = sanitizeTerminalText(event.name);
           const detail = event.detail ? ` ${sanitizeTerminalText(event.detail)}` : "";
-          const message = `⚡ [tool: ${name}]${detail}`;
-          events.emit("phaseStream", { text: `\n${message}\n` });
-          emitLog("info", message);
+          emitLog("info", `⚡ [tool: ${name}]${detail}`);
           break;
         }
         case "tool.end": {
           const name = sanitizeTerminalText(event.name);
-          if (event.ok) {
-            events.emit("phaseStream", { text: `✓ [tool: ${name}] completed\n` });
-          } else {
+          if (!event.ok) {
+            // A failure is the phase's business, not just bookkeeping: it is the one
+            // tool event the reader of the panel needs, so it goes to both.
             const message = `✗ [tool: ${name}] error: ${sanitizeTerminalText(event.detail ?? "unknown error")}`;
             events.emit("phaseStream", { text: `\n${message}\n` });
             emitLog("warn", message);
