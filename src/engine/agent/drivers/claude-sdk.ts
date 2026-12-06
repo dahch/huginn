@@ -224,6 +224,14 @@ export function createDefaultClaudeAdapter(): ClaudeSdkAdapter {
               if (message.type === "result" && message.subtype === "success") {
                 text = message.result;
               }
+              // The SDK does hand every assistant message with its content blocks,
+              // so `tool_use` is visible here. It is deliberately NOT forwarded:
+              // this driver declares `structuredEvents: false`, and the conformance
+              // contract forbids a non-structured driver from emitting `tool.start`,
+              // `usage` or any other structured event. Reporting tool activity here
+              // would be a capability the driver does not claim — the honest fix is
+              // to flip `structuredEvents` and wire the whole event set (text
+              // deltas, usage, tools) in one go, which is a separate change.
             }
             return text;
           } catch (err) {
