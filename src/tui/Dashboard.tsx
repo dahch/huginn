@@ -9,6 +9,8 @@ import { MarkdownBlock, markdownBlockRows, renderSegments, type MdSegment } from
 import { useTerminalSize } from "./useTerminalSize";
 import type { HistoryEntry, PromotionRecord } from "../state/schema";
 import { phasesForProfile, type ProfileName } from "../engine/profiles";
+import { concurrentStages } from "../engine/phaseGraph";
+import type { PhaseName } from "../engine/types";
 import { sanitizeTerminalText } from "../util/text";
 import { THEME, mcpStatusToken } from "./theme.js";
 import { headerRoleCells } from "./sessionContext.js";
@@ -194,6 +196,45 @@ function durationOf(entry: HistoryEntry): number | undefined {
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
   return end - start;
 }
+
+
+/**
+ * The groups of phases a profile runs as one concurrent stage, in rail order.
+ *
+ * Derived from the SAME policy the engine uses (`concurrentStages` over the
+ * profile's read-only steps), never from a list written here: if a profile changes,
+ * the rail changes with it. A group of one is omitted — there is nothing to mark.
+ */
+/**
+ * The suffix a rail row carries when its phase belongs to a concurrent stage.
+ *
+ * The first member says "together" and the rest only carry the mark, so the group
+ * reads as one block: `VALIDATE_STEP ⫴ together` / `SECURE_CHECK ⫴` / `REVIEW ⫴`.
+ * A phase in no group gets nothing, and a group of one never happens (the engine
+ * only groups two or more).
+ */
+export function concurrentMarker(groups: readonly string[][], phase: string): string | undefined {
+  const group = groups.find((candidate) => candidate.includes(phase));
+  if (group === undefined || group.length < 2) return undefined;
+  return group[0] === phase ? " ⫴ together" : " ⫴";
+}
+
+
+export function concurrentGroups(profile?: ProfileName): string[][] {
+  const steps = [...new Set<string>(phasesForProfile(profile))].map((phase) => ({
+    phase: phase as PhaseName,
+    readOnly: READ_ONLY_PHASES.has(phase),
+  }));
+  return concurrentStages(steps).map((stage) => stage.map((step) => step.phase));
+}
+
+/** Phases that may run together: the same four the engine guards as read-only. */
+const READ_ONLY_PHASES: ReadonlySet<string> = new Set([
+  "SPEC_AUDIT",
+  "VALIDATE_STEP",
+  "SECURE_CHECK",
+  "REVIEW",
+]);
 
 
 export function Dashboard({
@@ -1100,6 +1141,11 @@ function PipelineCard({
     displayPhases.push(currentPhase);
   }
 
+  // The concurrent stage each phase belongs to, if any.
+  const groups = concurrentGroups(profile).filter((group) => group.length > 1);
+  const groupOf = (phase: string): string[] | undefined =>
+    groups.find((group) => group.includes(phase));
+
   // Constrain visible phase items to available card height
   const maxItems = height ? Math.max(2, height - cardChrome("secondary").rows) : displayPhases.length;
   let itemsToRender = displayPhases;
@@ -1154,6 +1200,11 @@ function PipelineCard({
         // the status glyph (the spinner) that says where the run actually is.
         const isLast = index === itemsToRender.length - 1;
         const rail = isFix ? "   └─ " : ` ${isLast ? "└─" : "├─"} `;
+        // Phases the profile runs as ONE concurrent stage share a bracket, so the
+        // rail says out loud what the engine already does. Without it a reader had
+        // no way to tell two phases running together from two running in a row, and
+        // the only evidence was a log line that scrolls away.
+        const marker = concurrentMarker(groups, name);
         return (
           <Box key={name} justifyContent="space-between">
             <Text color={color} wrap="truncate">
@@ -1162,6 +1213,7 @@ function PipelineCard({
               <Text bold={isCurrent}>
                 {`${name.padEnd(13)}${EVIDENCE_GLYPHS[evidenceClassForPhase(name)]}`}
               </Text>
+              {marker ? <Text color={THEME.muted}>{marker}</Text> : null}
             </Text>
             <Text dimColor={THEME.colorEnabled && !isCurrent} color={color}>
               {st?.attempt && st.attempt > 1 ? `[att ${st.attempt}] ` : ""}

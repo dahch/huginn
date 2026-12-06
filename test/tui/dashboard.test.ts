@@ -2,7 +2,7 @@ import React from "react";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "./inkRender";
-import { capStreamRows, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, StreamCard } from "../../src/tui/Dashboard";
+import { capStreamRows, concurrentGroups, concurrentMarker, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, StreamCard } from "../../src/tui/Dashboard";
 import { runLiveTui, runTui } from "../../src/tui/app";
 import { events } from "../../src/engine/engineEvents";
 import type { CycleEngine } from "../../src/engine/cycle";
@@ -1136,4 +1136,28 @@ describe("run dashboard output panel: transcript mode and scrolling", () => {
     expect(output).toContain("report-line-19");
   });
 
+
+describe("concurrent groups in the rail", () => {
+  it("names the phases a profile runs together, and none when it has no overlap", () => {
+    // Derived from the engine's own policy, not a list kept here: if a profile
+    // changes, the rail changes with it.
+    expect(concurrentGroups("quality")).toEqual([["VALIDATE_STEP", "SECURE_CHECK", "REVIEW"]]);
+    expect(concurrentGroups("huginn")).toEqual([["SECURE_CHECK", "REVIEW"]]);
+    // sdd gained its pair by reordering; the four cheap profiles have none.
+    expect(concurrentGroups("sdd")).toEqual([["VALIDATE_STEP", "REVIEW"]]);
+    for (const profile of ["rdd", "odd", "lite", "strict-tdd"] as const) {
+      expect(concurrentGroups(profile), profile).toEqual([]);
+    }
+  });
+
+  it("marks the first member as together and the rest with the same bracket", () => {
+    const groups = concurrentGroups("quality");
+    expect(concurrentMarker(groups, "VALIDATE_STEP")).toBe(" ⫴ together");
+    expect(concurrentMarker(groups, "SECURE_CHECK")).toBe(" ⫴");
+    expect(concurrentMarker(groups, "REVIEW")).toBe(" ⫴");
+    // A sequential phase carries nothing, and a profile with no overlap marks none.
+    expect(concurrentMarker(groups, "EXECUTE")).toBeUndefined();
+    expect(concurrentMarker(concurrentGroups("lite"), "EXECUTE")).toBeUndefined();
+  });
+});
 });
