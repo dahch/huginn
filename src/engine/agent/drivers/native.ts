@@ -886,9 +886,37 @@ export function createNativePort(
             // verdict, stated in the one form `gateDecision` already understands, so
             // the report and the gate cannot disagree.
             const marker = structured ? AUDIT_STATUS_GLYPH[structured.verdict] : undefined;
+            // When the marker disagrees with the model's own JSON, say WHY in the
+            // report instead of silently rewriting it.
+            //
+            // `normalizeStructuredVerdict` escalates `pass` to `warning` when the
+            // answer carries findings ("a pass with problems is a warning"), and
+            // `parseAuditGateVerdict` merges that with any warning signal in the
+            // prose. The result looked arbitrary from outside: a report whose first
+            // line said `"verdict":"pass"` and ended on a green-looking summary was
+            // recorded WARNING, with nothing on screen explaining the escalation.
+            const escalated =
+              structured &&
+              structured.findings.length > 0 &&
+              structured.verdict === "warning" &&
+              /"verdict"\s*:\s*"pass"/.test(withJson);
+            // Careful with the heading: `parseAuditStatus` reads the FIRST
+            // `### Audit status:` line it finds, so the explanation must not start
+            // another one — that would make the parser read two markers and pick the
+            // worse of them by accident.
+            const reason = escalated
+              ? [
+                  "",
+                  "**Why this is WARNING and not PASS:** the answer declared \`pass\` but listed " +
+                    `${structured.findings.length} finding(s). A pass that carries findings is a ` +
+                    "warning — a gate cannot pass an increment while naming a problem with it. " +
+                    "Resolve the findings, or re-audit and state \`pass\` with none, and this " +
+                    "marker will read PASS.",
+                ].join("\n")
+              : "";
             const finalText =
               structured && marker && gatePhase && parseAuditGateVerdict(withJson) !== structured.verdict
-                ? `${withJson}\n\n### Audit status: ${marker}\n`
+                ? `${withJson}\n\n### Audit status: ${marker}\n${reason}`
                 : withJson;
 
             const promptResult: PromptResult = {

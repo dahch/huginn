@@ -942,3 +942,50 @@ describe("native runtime: a structured verdict reaches the gate it was written f
   }, 20_000);
 });
 
+
+describe("native runtime: an escalated verdict explains itself", () => {
+  it("says why a pass that carries findings was recorded as a warning", async () => {
+    // Found live: a VALIDATE_STEP answered {"verdict":"pass"} with one minor finding,
+    // the gate recorded WARNING (correctly — a pass with problems is a warning), and
+    // the report gave no reason at all. From outside it looked like the engine
+    // disagreeing with the model for no reason.
+    const dir = mkdtempSync(join(tmpdir(), "huginn-native-escalate-"));
+    const port = createNativePort(
+      { projectPath: dir, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: new ScriptedModel([
+            {
+              kind: "structured",
+              value: {
+                verdict: "pass",
+                summary: "all criteria exercised",
+                findings: ["[MINOR] one extra test beyond the criteria"],
+              },
+            },
+          ]) as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    const session = await port.createSession({ title: "iter 1: VALIDATE_STEP", directory: dir, model: "p/x" });
+    let text = "";
+    try {
+      text = (await session.prompt({ text: "audit it" })).text;
+    } finally {
+      await session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // The gate reads WARNING…
+    expect(parseAuditGateVerdict(text)).toBe("warning");
+    // …and the report says why, in the same breath.
+    expect(text).toContain("Why this is WARNING and not PASS");
+    // Exactly one marker: the parser reads the first `### Audit status:`, so a
+    // second one would make it pick a verdict by accident.
+    expect((text.match(/### Audit status:/g) ?? []).length).toBe(1);
+    expect(text).toMatch(/declared `pass` but listed 1 finding/);
+  }, 20_000);
+});
