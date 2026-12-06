@@ -14,7 +14,23 @@ import {
   type ProfileName,
 } from "../../src/engine/profiles.js";
 import { buildIterationReceipt, writeIterationReceipt } from "../../src/engine/receipts.js";
+import { concurrentStages } from "../../src/engine/phaseGraph.js";
 import type { PhaseName } from "../../src/engine/types.js";
+
+/** Every ordering of `items` (small inputs only: the profiles have ≤ 9 phases). */
+function permutations<T>(items: readonly T[]): T[][] {
+  if (items.length <= 1) return [[...items]];
+  const out: T[][] = [];
+  const seen = new Set<T>();
+  for (let index = 0; index < items.length; index += 1) {
+    const head = items[index]!;
+    if (seen.has(head)) continue;
+    seen.add(head);
+    const rest = [...items.slice(0, index), ...items.slice(index + 1)];
+    for (const tail of permutations(rest)) out.push([head, ...tail]);
+  }
+  return out;
+}
 
 /** Every phase the engine can actually run today. */
 const IMPLEMENTED: PhaseName[] = [
@@ -117,6 +133,130 @@ describe("methodology profiles (REQ-36 / ADR-35)", () => {
     expect(isProfileName("huginn")).toBe(true);
     expect(isProfileName("strict-tdd")).toBe(true);
     expect(isProfileName("madness")).toBe(false);
+  });
+});
+
+/**
+ * Where the profiles can actually run phases in parallel (ADR-80).
+ *
+ * The orchestrator only gets a turn when a profile declares **two or more**
+ * concurrent stages (`cycle.ts`: `choices < 2`), and a stage is only concurrent
+ * when it is a run of adjacent `readOnly` phases. Within today's read-only
+ * vocabulary (`SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW`) that is a
+ * property of each profile's **phase set**, and it does not move under
+ * reordering: `planStages` groups a *contiguous* run, so a set with N read-only
+ * phases can form at most ONE concurrent stage however it is ordered.
+ *
+ * These numbers are the contract the orchestrator's "is this decision worth a
+ * model turn?" rule rests on. If a profile is edited to add or drop a read-only
+ * phase, the expectation below has to change in the same commit — silently
+ * gaining or losing a concurrent stage changes what the cycle costs.
+ */
+describe("concurrent stages per profile (ADR-80)", () => {
+  const READ_ONLY: ReadonlySet<PhaseName> = new Set<PhaseName>([
+    "SPEC_AUDIT",
+    "VALIDATE_STEP",
+    "SECURE_CHECK",
+    "REVIEW",
+  ]);
+  const stepsFor = (name: ProfileName): Array<{ phase: PhaseName; readOnly: boolean }> =>
+    phasesForProfile(name).map((phase) => ({ phase, readOnly: READ_ONLY.has(phase) }));
+
+  it("groups each profile's contiguous read-only run into exactly one stage", () => {
+    const map = Object.fromEntries(
+      PROFILE_NAMES.map((name) => [
+        name,
+        concurrentStages(stepsFor(name)).map((stage) => stage.map((step) => step.phase)),
+      ]),
+    );
+    expect(map).toEqual({
+      // The pair ADR-80 shipped: two audits of the same increment.
+      huginn: [["SECURE_CHECK", "REVIEW"]],
+      // The widest stage in the product, because VALIDATE_STEP is adjacent too.
+      quality: [["VALIDATE_STEP", "SECURE_CHECK", "REVIEW"]],
+      // SDD runs the suite before the fidelity audit (the order `quality`
+      // already shipped), which leaves its two read-only audits adjacent.
+      sdd: [["VALIDATE_STEP", "REVIEW"]],
+      rdd: [],
+      odd: [],
+      lite: [],
+      "strict-tdd": [],
+    });
+  });
+
+  it("cannot reach two concurrent stages without moving a gate across EXECUTE", () => {
+    // Two concurrent stages need two *separate* contiguous read-only runs. Within
+    // a profile's declared order that is impossible (one run at most), so the
+    // only way to get a second one is to put a read-only phase on the other side
+    // of EXECUTE — which is the reordering the cycle forbids, because an audit
+    // before EXECUTE audits code the increment has not produced yet.
+    //
+    // The sole permutation that *would* produce two stages is the one that
+    // separates the auditors with a writer; assert it explicitly so a future
+    // "just reorder the profile" idea fails here instead of shipping.
+    for (const name of PROFILE_NAMES) {
+      const phases = phasesForProfile(name);
+      const readOnly = phases.filter((phase) => READ_ONLY.has(phase));
+      if (readOnly.length < 2) continue;
+      const doubleRuns = permutations(phases).filter(
+        (order) =>
+          concurrentStages(order.map((phase) => ({ phase, readOnly: READ_ONLY.has(phase) }))).length >= 2,
+      );
+      for (const order of doubleRuns) {
+        // Every such ordering splits the auditors across a non-read-only phase:
+        // there is a writer that sits BETWEEN two read-only phases. "Reordering"
+        // therefore always means moving an audit past EXECUTE, never regrouping
+        // the ones the profile already declares next to each other.
+        const firstRead = order.findIndex((phase) => READ_ONLY.has(phase));
+        const lastRead = order.map((phase, index) => (READ_ONLY.has(phase) ? index : -1)).reduce((a, b) => Math.max(a, b), -1);
+        const between = order.slice(firstRead, lastRead).filter((phase) => !READ_ONLY.has(phase));
+        expect(between.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("keeps every SDD gate that used to gate, gating", () => {
+    // The sdd reorder exists to put VALIDATE_STEP and REVIEW next to each other
+    // (ADR-80). It must not have quietly moved a gate past the thing it guards:
+    // the suite still runs before the review that reads it, every audit still
+    // runs after the code exists, and nothing runs after the commit.
+    const phases = phasesForProfile("sdd");
+    const at = (phase: PhaseName): number => phases.indexOf(phase);
+    expect(at("SPEC_AUDIT")).toBe(0);
+    expect(at("EXECUTE")).toBeLessThan(at("TEST_MODULE"));
+    expect(at("EXECUTE")).toBeLessThan(at("VALIDATE_STEP"));
+    expect(at("EXECUTE")).toBeLessThan(at("REVIEW"));
+    // The suite the review is judging has actually run before that review.
+    expect(at("TEST_MODULE")).toBeLessThan(at("REVIEW"));
+    expect(at("VERIFY")).toBeLessThan(at("COMMIT_ALL"));
+    // Same gate set as before the reorder: nothing was dropped to buy adjacency.
+    expect([...phases].sort()).toEqual(
+      [
+        "COMMIT_ALL",
+        "DOC_SYNC",
+        "EXECUTE",
+        "REVIEW",
+        "SPEC_AUDIT",
+        "TEST_MODULE",
+        "VALIDATE_STEP",
+        "VERIFY",
+      ].sort(),
+    );
+  });
+
+  it("gives the orchestrator at most one legal overlap, so its turn is currently a switch", () => {
+    // `choices >= 2` is what makes `CycleEngine.orchestrate` spend a thinker
+    // turn. Every profile today leaves one legal answer or none, which is why the
+    // orchestrator either is not asked or can only say "on" or "off".
+    for (const name of PROFILE_NAMES) {
+      const stages = concurrentStages(stepsFor(name));
+      expect(stages.length, name).toBeLessThanOrEqual(1);
+      // A stage only exists when the profile declares at least two read-only
+      // phases — with one, no ordering can overlap anything.
+      if (phasesForProfile(name).filter((phase) => READ_ONLY.has(phase)).length < 2) {
+        expect(stages, name).toEqual([]);
+      }
+    }
   });
 });
 

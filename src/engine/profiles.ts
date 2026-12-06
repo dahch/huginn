@@ -94,7 +94,19 @@ export const PROFILES: Record<ProfileName, ProfileSpec> = {
     id: "sdd",
     name: "Spec-Driven Development",
     description: "Proposal → spec → design → tasks → apply → verify → archive",
-    phases: ["SPEC_AUDIT", "EXECUTE", "VALIDATE_STEP", "TEST_MODULE", "REVIEW", "DOC_SYNC", "VERIFY", "COMMIT_ALL"],
+    /**
+     * Tests run **before** the spec-fidelity audit, which is the order `quality`
+     * already ships: `TEST_MODULE` runs the suite and writes nothing, so the
+     * increment audit and the review that follow it are looking at the same
+     * tree either way — but only in this order are `VALIDATE_STEP` and `REVIEW`
+     * *adjacent*, which is what lets ADR-80 overlap them.
+     *
+     * The gate SET is unchanged (same phases, same blocking gates, same
+     * evidence); only the sequence of two read-only audits against a writer
+     * moved, and it moved to match the sibling profile rather than to a new
+     * convention.
+     */
+    phases: ["SPEC_AUDIT", "EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "REVIEW", "DOC_SYNC", "VERIFY", "COMMIT_ALL"],
     evidence: "receipt",
     preamble:
       "Work spec-first: before writing code, state the proposal, the spec deltas, the design " +
