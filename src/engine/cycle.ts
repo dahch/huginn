@@ -220,8 +220,23 @@ export function gateDecision(input: GateInput): { verdict: Verdict; judge: boole
   // action items are unconsumable (`fixPhase === null`).
   const marker = input.auditStatus ?? null;
   if (!input.blocking) return { verdict: marker ?? "blocked", judge: false };
-  if (marker === "pass") return { verdict: "pass", judge: false };
-  return { verdict: marker ?? "blocked", judge: true };
+  // The report's own marker decides, and nothing re-asks the model to confirm it.
+  //
+  // The second call existed to turn a prose report into structured action items.
+  // That trade is wrong now: `REVIEW` and `SECURE_CHECK` already run on the judge
+  // model (ADR-80), so re-classifying their own verdict asks the same model to
+  // agree with itself — and it can only make things worse, because
+  // `mergeAuditVerdict` takes the more severe of the two. Worse still, a `warning`
+  // paid a full model turn and a run could hang there with its report already on
+  // disk (seen live: six silent minutes on a REVIEW warning).
+  //
+  // A blocked gate is diagnosed by the THINKER, which proposes the fix and the
+  // executor applies it: that is where structured remediation comes from, not from
+  // a second opinion on the verdict. Only a MISSING marker still costs a turn,
+  // because then the report said nothing at all and failing closed blind would be
+  // worse than asking.
+  if (marker === null) return { verdict: "blocked", judge: true };
+  return { verdict: marker, judge: false };
 }
 
 /** The marker is the floor; the judge may only escalate it (mirrors `computeValidateVerdict`). */
@@ -2266,12 +2281,16 @@ export class CycleEngine {
 
         const tactical = step.fixPhase === "FIX_VERIFY" || step.fixPhase === "FIX_TEST";
         const direct = tactical && curAttempt === 1;
-        // The judge already decided the corrections for a judge-owned gate, so a
-        // `REVIEW`/`SECURE_CHECK` block goes straight to the executor with that
-        // plan: paying the architect to re-diagnose a decision the judge just made
-        // is how a fix round turned into a rewrite (ADR-80). A gate with no plan
-        // keeps the previous diagnosis path untouched.
-        const judged = step.role === "judge" && hasCorrectionPlan(result.correctionPlan);
+        // A blocked gate is diagnosed by the THINKER, always.
+        //
+        // ADR-80 used to skip that for a judge-owned gate that carried a
+        // `correctionPlan`, on the theory that re-diagnosing a decision the judge
+        // had just made turned a fix into a rewrite. In practice the plan came from
+        // a second model call that could also disagree with the verdict itself, and
+        // the review's own findings are evidence, not a plan: they say what is
+        // wrong, never what to change and how to prove it. The thinker reads the
+        // reason, proposes the fix, and the executor applies it.
+        const judged = false;
         // The evidence of the previous fix attempt travels with a re-run: a second
         // judge round must see what the executor actually did, not the same
         // report twice (ADR-80). Read from the report the fix turn persisted, so

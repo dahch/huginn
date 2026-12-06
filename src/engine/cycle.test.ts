@@ -1450,9 +1450,18 @@ describe("gateDecision", () => {
     });
   });
 
-  it("judges a warning or blocked marker to extract structured action items", () => {
-    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning" }).judge).toBe(true);
-    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "blocked" }).judge).toBe(true);
+  it("trusts the report's own marker instead of re-asking the model", () => {
+    // The role already runs on the judge model (ADR-80): asking it to confirm its
+    // own verdict is a second call that can only make the verdict worse, and a
+    // warning paid a full turn for it — the turn where a run was seen hanging with
+    // its report already written. Structured remediation comes from the thinker
+    // diagnosing a BLOCKED gate, not from a second opinion on the marker.
+    for (const marker of ["pass", "warning", "blocked"] as const) {
+      expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: marker })).toEqual({
+        verdict: marker,
+        judge: false,
+      });
+    }
   });
 
   it("fails closed on a missing marker", () => {
