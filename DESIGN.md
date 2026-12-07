@@ -254,17 +254,25 @@ interface PipelineStep {
 }
 ```
 
-| phase | fn | gate | fixPhase | blocking | readOnly |
-|---|---|---|---|---|---|
-| SPEC_AUDIT | `specAudit` | spec-audit | FIX_SPEC | ✅ | ✅ |
-| EXECUTE | `execute` | none | — | — | — |
-| VALIDATE_STEP | `validateStep` | validate-step | FIX_VALIDATE | ✅ | ✅ |
-| TEST_MODULE | `testModule` | judge | FIX_TEST | ✅ | — |
-| VERIFY | `verifyIteration` | none (structural) | FIX_VERIFY | ✅ | — |
-| SECURE_CHECK | `secureCheck` | judge | FIX_SECURITY | ✅ | ✅ |
-| REVIEW | `review` | judge | FIX_REVIEW | ✅ | ✅ |
-| DOC_SYNC | `docSync` | none | — | — | — |
-| COMMIT_ALL | `commitAll` | none | — | — | — |
+| phase | fn | gate | role | fixPhase | blocking | readOnly |
+|---|---|---|---|---|---|---|
+| SPEC_AUDIT | `specAudit` | spec-audit | executor | FIX_SPEC | ✅ | ✅ |
+| EXECUTE | `execute` | none | executor | — | — | — |
+| VALIDATE_STEP | `validateStep` | validate-step | executor | FIX_VALIDATE | ✅ | ✅ |
+| TEST_MODULE | `testModule` | audit-status | executor | FIX_TEST | ✅ | — |
+| VERIFY | `verifyIteration` | none (structural) | none | FIX_VERIFY | ✅ | — |
+| SECURE_CHECK | `secureCheck` | audit-status | judge | FIX_SECURITY | ✅ | ✅ |
+| REVIEW | `review` | audit-status | judge | FIX_REVIEW | ✅ | ✅ |
+| DOC_SYNC | `docSync` | none | executor | — | — | docs only |
+| COMMIT_ALL | `commitAll` | none | executor | — | — | — |
+
+`readOnly` is the stricter of the two: the phase must not modify the tree at all. `DOC_SYNC` is not
+read-only — its job is editing files — so it carries the narrower rule instead: the policy refuses a
+write outside `*.md` (`phase-writes-documents`), and its prompt and tool budget scope it to the
+documents this increment invalidated (ADR-81).
+
+`role` is the model the step runs on (ADR-80): `executor` is the author, `judge` is the model that
+disagrees with it, and `none` means the step never prompts a model.
 
 Every step is a **prompt huginn composes itself** (`src/engine/steps/`), sent through the single
 `promptWithContext` seam; no step is an installed slash command, and only `EXECUTE`/the `FIX_*` phases
@@ -456,12 +464,21 @@ flowchart LR
   misread.
 - `spec-audit` verdicts come from the `Overall fidelity:` line or the bare
   keywords `MAJOR DEVIATION` / `MINOR DRIFT` / `ALIGNED`.
-- `judgePhase` asks the **executor** model to classify a **non-pass or unreadable** report as strict JSON
+- `judgePhase` asks the **judge** role's model to classify a report as strict JSON
   (`extractJson` does brace-matching extraction; `normalizeJudgeOutput`
   validates the shape). Reports are truncated to 24 000 chars before judging.
   If the judge's own output can't be parsed, keyword heuristics run, and if
   those also fail the gate fails closed to `blocked` (`parsed: false` is logged
   so unreadable-judge events are distinguishable).
+- **When that turn is paid for** (ADR-81). `gateDecision` starts from the report's own
+  `### Audit status:` marker and asks a second time only where the answer can add
+  something: a **missing** marker (nothing was stated, so failing closed blind would be
+  worse than asking), or a non-green marker on a gate the **executor** owns —
+  `TEST_MODULE` — where the judge is a different model reading the author's work and
+  `mergeAuditVerdict` lets it escalate the verdict. On `REVIEW` and `SECURE_CHECK` the
+  call is skipped: those already run on the judge model, so it would ask the author to
+  grade itself, and it is where a run was seen hanging six minutes with its report
+  already on disk.
 - Non-blocking steps (`EXECUTE`, `DOC_SYNC`, `COMMIT_ALL`) record their verdict
   but never stop the pipeline.
 - `skipped` is a fourth `Verdict` value that lives *outside* the gate model: it

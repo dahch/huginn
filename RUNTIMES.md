@@ -83,6 +83,22 @@ seams (`makeRecordingPort`, `makeHangingPort`, `makeEffortRecordingPort`,
 by name rather than passed. A driver that ignores `model`, `timeoutMs` or a
 claimed `reasoningEffort` fails the suite.
 
+Two consequences of honouring the contract per turn are worth stating, because they are
+about the *native* driver's own state and not about the port:
+
+- **A turn starts a clean conversation.** The SDK's `Agent` accumulates `messages` across
+  `stream()` calls, and the engine retries a phase inside one session. Since `native`
+  declares `sessionHistory: false` — huginn is the journal, a phase is one self-contained
+  prompt — the driver clears that history at the start of every turn. Without it a retry
+  replayed the previous attempt's assistant turn and its tool results, which is how a
+  `REVIEW` that failed on an empty tool result failed four times with the same `toolUseId`.
+- **An abandoned turn retires the agent.** The SDK clears its invocation lock in the stream
+  generator's `finally`, and a generator parked on a provider that never answers cannot reach
+  it: the next turn then fails with *"Agent is already processing an invocation"*. Asking the
+  stream to close does not resolve either, so the driver replaces the `Agent` for the next
+  turn, reusing the cached model and the same toolset and ledger. `agent.cancel()` is called
+  first, so a turn still mid-loop stops at the SDK's own checkpoints.
+
 ## The guest runtimes
 
 Everything below applies to a runtime that is **not** `native`. The difference is

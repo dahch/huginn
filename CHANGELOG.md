@@ -145,6 +145,32 @@
   ask a local OpenAI-compatible server (`ollama`'s `/v1/models`, with a 1.5 s bound) what it actually serves,
   so the native runtime lists the models that exist instead of a hardcoded guess.
 
+### Changed
+
+- **The report's marker decides, and a block is diagnosed by the thinker (ADR-81).** The gate no longer
+  pays a second model call to re-classify a verdict the report already stated: on `REVIEW` and
+  `SECURE_CHECK` that call asked the judge model to grade its own report, and it was where a run sat
+  six silent minutes with its report already on disk. It survives only where it adds information — a
+  **missing** marker (fail closed), or a non-green marker on an **executor**-owned gate
+  (`TEST_MODULE`), where the judge is a different model and may escalate the verdict. The architect
+  diagnosis is no longer skipped for a judge-owned gate: a blocked gate is diagnosed by the thinker,
+  whose plan the executor applies, and the retry budget still ends in retry / force-continue / abort.
+- **A `warning` continues the run and keeps its findings.** A warning never blocks and never triggers
+  a fix — a run that fixed every minor finding would not terminate — but the findings it named used to
+  die in the report prose. They are recorded on the history entry and rendered by `PROGRESS.md` as
+  `deferred: <finding>`, so a later phase or session can act on them.
+- **`DOC_SYNC` writes documents and nothing else.** It cannot be a read-only phase (its job is
+  editing), so it carries a narrower rule: the policy refuses a write outside `*.md`
+  (`phase-writes-documents`), the prompt scopes it to the documents this increment invalidated and
+  forbids building or testing, and a **default** budget of 80 tool calls keeps it from exploring
+  without end — `maxToolCallsPerPhase` raises it, and exhausting it is reported instead of silently
+  truncated.
+- **The role prompts say the task, not the lecture.** `SECURE_CHECK` carried 7 185 characters of role
+  text per turn, over half of it a Java/Spring playbook for a repository that is C++/CMake; the
+  security, review and doc roles are rewritten around what to look for in *this* change plus the
+  output contract — 9 152 characters (about 2 288 tokens) less per turn, with a budget test holding
+  them there.
+
 ### Documentation
 
 - **The repository gets a door, and a filter.** Engineering is not discovered through a README: it is
