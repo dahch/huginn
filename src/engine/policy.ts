@@ -63,6 +63,8 @@ export type PolicyCode =
   | "path-outside-workspace"
   /** The phase is read-only and the tool writes. */
   | "read-only-phase"
+  /** The phase edits documents only, and the tool writes somewhere else. */
+  | "phase-writes-documents"
   /** The tool is not part of the declared set. */
   | "unknown-tool"
   /** The command matched a denial rule. */
@@ -277,6 +279,19 @@ function deny(code: PolicyCode, tool: string, detail: string, reason: string): P
  * the phase rather than a misleading path. Every refusal explains itself in words
  * the model receives *and* the receipt records.
  */
+/**
+ * Whether a path is a document a doc-sync turn may write.
+ *
+ * Markdown only: the phase's contract is "synchronise the docs", and every artifact
+ * it legitimately produces — README, SPEC, DESIGN, ADR, AGENTS, release notes — is
+ * a `.md` file. Treating "not source" as allowed would leave the question open;
+ * naming the one extension closes it.
+ */
+export function isDocumentPath(target: string): boolean {
+  const cleaned = target.trim().toLowerCase().split(/[?#]/, 1)[0] ?? "";
+  return cleaned.endsWith(".md") || cleaned.endsWith(".mdx");
+}
+
 export function decideToolCall(tool: string, input: unknown, context: PolicyContext): PolicyDecision {
   if (!NATIVE_TOOL_NAMES.includes(tool)) {
     return deny("unknown-tool", tool, tool, "the tool is not part of the declared tool set");
@@ -300,6 +315,25 @@ export function decideToolCall(tool: string, input: unknown, context: PolicyCont
       String(pathOf(input)),
       `${context.phase ?? "this phase"} is read-only and may not modify the tree (ADR-40)`,
     );
+  }
+
+  // DOC_SYNC writes DOCUMENTS, and nothing else.
+  //
+  // It cannot be a read-only phase — its whole job is editing files — but that left
+  // it free to touch source. Seen live: it spent four minutes running cmake and
+  // ctest instead of syncing documentation. The build is now forbidden in its
+  // prompt; this is the half a prompt cannot enforce, so a doc-sync turn that
+  // decides to "fix" a source file is refused here, with the reason.
+  if (writes && context.phase === "DOC_SYNC") {
+    const target = pathOf(input);
+    if (!isDocumentPath(target)) {
+      return deny(
+        "phase-writes-documents",
+        tool,
+        String(target),
+        "DOC_SYNC only edits documentation (*.md); the code is not this phase's to change",
+      );
+    }
   }
 
   if (tool === SHELL_TOOL) {

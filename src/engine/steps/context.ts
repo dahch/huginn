@@ -242,8 +242,21 @@ function runGitBounded(dir: string, args: string[], maxBytes: number): GitBounde
 export function gitOutput(ctx: StepContext, args: string[], max = MAX_EMBEDDED_OUTPUT): string {
   const res = runGitBounded(stepDirectory(ctx), args, max + 4096);
   if (res.code !== 0) {
-    const detail = res.stderr || res.stdout.trim() || `exit code ${res.code}`;
-    return `(git failed: ${sanitizeDerivedText(detail)})`;
+    // ONE line, never the tool's whole usage text.
+    //
+    // Found live: a prompt built outside a git repository carried forty lines of
+    // `git diff` help — every option it accepts — because git answers a bare
+    // "not a repository" with its manual. Those are tokens spent teaching the model
+    // a CLI it is not being asked to use, on top of the fact that the command
+    // failed. The first meaningful line says what went wrong; the rest is noise.
+    const detail = (res.stderr || res.stdout).trim();
+    const meaningful =
+      detail
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line !== "" && !/^(uso|usage|advertencia|warning):.*\b(diff|log|status)\b/i.test(line)) ??
+      `exit code ${res.code}`;
+    return `(git failed: ${sanitizeDerivedText(meaningful)})`;
   }
   const out = sanitizeDerivedText(res.stdout).trim();
   if (out.length === 0) return "";
