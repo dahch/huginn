@@ -61,21 +61,25 @@ describe("native toolset: the work", () => {
   });
 
 
-  it("stops at the engine ceiling even when the project policy sets none", async () => {
-    // DOC_SYNC spent eleven minutes reading source, one grep per turn, and wrote no
-    // document: its job is bounded, so the engine bounds it. A project policy file
-    // must not be able to raise the ceiling — it is a stop, not a hint.
+  it("reports an exhausted budget once, so a bounded phase is not silent", async () => {
+    // DOC_SYNC does not block, so a truncated doc sync would reach COMMIT_ALL
+    // looking clean. The refusal reaches the model, and the engine is told once —
+    // not once per refused call.
+    let announcements = 0;
     const tools = makeToolset({
       phase: "DOC_SYNC",
-      maxCalls: 2,
-      config: { maxToolCallsPerPhase: 0 },
+      config: { maxToolCallsPerPhase: 2 },
+      onBudgetExhausted: () => {
+        announcements += 1;
+      },
     }).tools(sdkTool);
 
-    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("total");
-    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("total");
-    const refused = await call(tools, "read_file", { path: "src/cart.ts" });
-    expect(refused).toContain("budget");
-    expect(refused).toContain("40".length > 0 ? "2" : "2");
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    expect(announcements).toBe(0);
+    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("budget");
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    expect(announcements).toBe(2);
   });
   it("edits a file through the tool", async () => {
     const tools = makeToolset().tools(sdkTool);

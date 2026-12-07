@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createNativePort, nativeSystemPrompt } from "../../../src/engine/agent/drivers/native";
+import { createNativePort, nativeSystemPrompt, withPhaseBudget } from "../../../src/engine/agent/drivers/native";
 import { ScriptedModel, type ScriptedTurn } from "./scriptedModel";
 import type { RuntimeEvent } from "../../../src/engine/agent/port";
 import { CycleEngine } from "../../../src/engine/cycle";
@@ -1047,4 +1047,21 @@ describe("native runtime: a timed-out turn releases the agent", () => {
       await session.close();
     }
   }, 30_000);
+});
+
+describe("native runtime: the phase budget is a default, not a rule", () => {
+  it("lets a project raise what the engine assumes a phase needs", () => {
+    // A fixed ceiling is a guess: right for a small repository, wrong for a large
+    // one. It is therefore ordinary policy with a default, and a project that
+    // needs more says so.
+    expect(withPhaseBudget(undefined, "DOC_SYNC")).toEqual({ maxToolCallsPerPhase: 80 });
+    expect(withPhaseBudget({}, "DOC_SYNC")).toEqual({ maxToolCallsPerPhase: 80 });
+    // The project wins, in both directions.
+    expect(withPhaseBudget({ maxToolCallsPerPhase: 500 }, "DOC_SYNC")).toEqual({ maxToolCallsPerPhase: 500 });
+    expect(withPhaseBudget({ maxToolCallsPerPhase: 5 }, "DOC_SYNC")).toEqual({ maxToolCallsPerPhase: 5 });
+    // Phases with no default inherit the project unchanged: bounding EXECUTE or
+    // REVIEW would cut real work.
+    expect(withPhaseBudget({}, "EXECUTE")).toEqual({});
+    expect(withPhaseBudget({ denyCommands: ["rm"] }, "REVIEW")).toEqual({ denyCommands: ["rm"] });
+  });
 });

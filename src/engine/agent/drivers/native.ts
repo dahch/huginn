@@ -13,7 +13,7 @@ import type { BeforeToolCallEvent, InterventionHandler } from "@strands-agents/s
 import { z } from "zod";
 import { homedir } from "node:os";
 import { readPolicyFile } from "../native/fs";
-import { policyRuleNames } from "../../policy";
+import { policyRuleNames, type PolicyConfig } from "../../policy";
 import { NativeToolset, type RecordedToolCall } from "../native/tools";
 import {
   apiKeyFrom,
@@ -74,14 +74,30 @@ const AUDIT_STATUS_GLYPH: Partial<Record<Verdict, string>> = {
 };
 
 /**
- * How many tool calls DOC_SYNC may make before it has to write.
+ * A DEFAULT tool budget per phase, used only when the project sets none.
  *
- * Sized for the real job — read the diff, read a few documents, edit them — with
- * room to spare, not for an audit of the documentation set against the whole
- * codebase. A phase that hits this ceiling is told to stop exploring and write what
- * it has, so the run always reaches COMMIT_ALL.
+ * Deliberately a default and not a rule. "How many calls a doc-sync turn needs"
+ * depends on the repository, so a fixed ceiling is a guess: it is right for a small
+ * project and wrong for a large one. Making it ordinary policy means a project can
+ * raise it, while the engine still keeps a phase from exploring without end by
+ * default (DOC_SYNC spent eleven minutes reading source and wrote no document).
  */
-const DOC_SYNC_CALL_BUDGET = 40;
+const PHASE_TOOL_BUDGET: Partial<Record<PhaseName, number>> = { DOC_SYNC: 80 };
+
+/**
+ * The policy config a phase actually runs under: the project's, unless the project
+ * stated no budget and the phase has a default.
+ */
+export function withPhaseBudget(config: PolicyConfig | undefined, phase: PhaseName | undefined): PolicyConfig {
+  if (phase === undefined) return config ?? {};
+  // The project wins, in both directions: a repository that states a budget knows
+  // its own size, and this default is only a guess about it.
+  const stated = config?.maxToolCallsPerPhase ?? 0;
+  if (stated > 0) return config ?? {};
+  const fallback = PHASE_TOOL_BUDGET[phase];
+  if (fallback === undefined) return config ?? {};
+  return { ...config, maxToolCallsPerPhase: fallback };
+}
 
 /** The capability set, declared rather than implied, and all of it true. */
 const CAPABILITIES: RuntimeCapabilities = {
@@ -592,15 +608,25 @@ export function createNativePort(
       const sdk = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");
       const { Agent } = sdk;
       const calls: RecordedToolCall[] = [];
+      /** Warn once per turn, not once per refused call. */
+      let budgetWarned = false;
       const toolset = new NativeToolset({
         workspaceRoot,
         ...(phase !== undefined ? { phase } : {}),
-        config: policyFile.config,
-        // DOC_SYNC gets a ceiling: its job is to update the documents this diff
-        // invalidated, and it was spending eleven minutes grepping source with one
-        // call per turn while writing nothing. Every other phase keeps the user's
-        // own budget (0 = none) — bounding EXECUTE or REVIEW would cut real work.
-        ...(phase === "DOC_SYNC" ? { maxCalls: DOC_SYNC_CALL_BUDGET } : {}),
+        // A default budget for the phase, not an imposed one: it goes into the same
+        // config field the project policy uses, so a repository that legitimately
+        // needs more can raise it. A heuristic must be overridable — only an
+        // invariant (path containment, a read-only phase) outranks a project file.
+        config: withPhaseBudget(policyFile.config, phase),
+        onBudgetExhausted: () => {
+          // Once, not per refused call.
+          if (budgetWarned) return;
+          budgetWarned = true;
+          sessionOptions.sink?.({
+            type: "error",
+            message: `${phase ?? "this phase"} hit its tool budget of ${withPhaseBudget(policyFile.config, phase).maxToolCallsPerPhase} calls; it will finish with the documents it has. Raise maxToolCallsPerPhase in .huginn/policy.json if this repository needs more.`,
+          });
+        },
         commandTimeoutMs: 15 * 60_000,
         // The console's live output panel is what a reader watches during a long
         // phase; a driver that reports nothing is a blank panel for minutes, which
