@@ -603,7 +603,20 @@ export class LiveEngine {
     }
   }
 
-  updateModels(models: { thinker?: string; executor?: string; judge?: string }): Models {
+  /**
+   * Switch the models a role runs on, and — when the picker collected one — the
+   * thinking effort each role sends (ADR-80).
+   *
+   * The effort rides here rather than in a method of its own because it is part
+   * of the same answer: the picker asks model → effort in one walk, and a cycle
+   * started between the two calls would run a level nobody chose. `undefined`
+   * keeps whatever the run already had, which is why an omitted role is not the
+   * same as an explicitly cleared one.
+   */
+  updateModels(
+    models: { thinker?: string; executor?: string; judge?: string },
+    reasoning?: Partial<Record<"thinker" | "executor" | "judge", string>>,
+  ): Models {
     const newThinker = models.thinker ?? formatModel(this.models.thinker);
     const newExecutor = models.executor ?? formatModel(this.models.executor);
     // An omitted judge follows the executor when the executor itself moved;
@@ -615,6 +628,11 @@ export class LiveEngine {
     this.cfg.thinker = newThinker;
     this.cfg.executor = newExecutor;
     if (newJudge !== undefined) this.cfg.judge = newJudge;
+    // The effort has to reach `cfg`, not just this object: `CycleEngine` reads
+    // `cfg.reasoning[role]` when it opens a phase's session.
+    if (reasoning !== undefined) {
+      this.cfg.reasoning = { ...(this.cfg.reasoning ?? {}), ...reasoning };
+    }
     return this.models;
   }
 

@@ -250,6 +250,9 @@ export function renderProgressMarkdown(projectPath: string, state: HarnessState)
         `- ${mark} ${phaseGlyph(e.phase)} **${meta.label}** (attempt ${e.attempt}, ${e.model}) — ${e.summary}`,
       );
       if (e.reportPath) lines.push(`  - report: \`${e.reportPath}\``);
+      // A warning passed the gate, so its findings are the run's only record of what
+      // it decided to continue past (they used to exist only in the report prose).
+      for (const finding of e.findings ?? []) lines.push(`  - deferred: ${finding}`);
     }
     lines.push("");
   }

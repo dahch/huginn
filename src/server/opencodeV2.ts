@@ -24,6 +24,15 @@ export interface V2PromptOptions extends V2Auth {
   text: string;
   agent?: string;
   model?: ModelRef;
+  /**
+   * The thinking effort for this turn (ADR-80).
+   *
+   * The driver claims `capabilities.reasoningEffort` and the contract says such a
+   * driver forwards the level **per turn**; the session's own level covers the
+   * rest. An endpoint that does not know the field ignores it, which is the same
+   * fail-open rule the native runtime's provider fields follow.
+   */
+  reasoning?: string;
   directory?: string;
   timeoutMs?: number;
   /** Answers a permission request; absent means deny (fail closed). */
@@ -146,6 +155,7 @@ export async function promptV2(options: V2PromptOptions): Promise<V2PromptResult
         text: options.text,
         ...(options.agent ? { agent: options.agent } : {}),
         ...(options.model ? { model: { providerID: options.model.providerID, modelID: options.model.modelID } } : {}),
+        ...(options.reasoning ? { reasoning: options.reasoning } : {}),
         ...(options.directory ? { directory: options.directory } : {}),
       },
     );

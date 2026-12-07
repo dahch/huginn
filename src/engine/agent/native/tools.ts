@@ -58,6 +58,15 @@ export interface NativeToolsetOptions {
   readonly workspaceRoot: string;
   readonly phase?: PhaseName;
   readonly config?: PolicyConfig;
+  /**
+   * Called when a call is refused for exhausting the phase's tool budget.
+   *
+   * The budget itself is ordinary policy (`maxToolCallsPerPhase`), so the engine
+   * only supplies a DEFAULT for the phases it wants bounded and a project file can
+   * raise it. This hook exists because a bounded phase that does not block would
+   * otherwise finish looking clean.
+   */
+  readonly onBudgetExhausted?: () => void;
   /** Wall-clock bound for one `run_command`. */
   readonly commandTimeoutMs?: number;
   /** Called for every call, in order, so the driver can stream and record. */
@@ -144,6 +153,11 @@ export class NativeToolset {
     const startedAt = Date.now();
     const ordinal = this.calls.length + 1;
     const decision = decideToolCall(name, input, this.context());
+    // A budget denial is worth a log line: DOC_SYNC does not block, so a truncated
+    // doc sync would otherwise reach COMMIT_ALL looking exactly like a clean one.
+    if (decision.type === "deny" && decision.denial.code === "budget-exhausted") {
+      this.options.onBudgetExhausted?.();
+    }
 
     if (decision.type === "deny") {
       const call: RecordedToolCall = {

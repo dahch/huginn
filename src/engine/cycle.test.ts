@@ -12,6 +12,8 @@ import {
   specAuditNeeded,
 } from "./cycle";
 import { events } from "./engineEvents";
+import { phasesForProfile, PROFILE_NAMES, type ProfileName } from "./profiles";
+import type { PhaseName } from "./types";
 import { git } from "./diff";
 import { treeHash } from "./receipts";
 import { WorktreeManager, sandboxPath, type Sandbox, type PromoteResult } from "./worktree";
@@ -497,7 +499,11 @@ describe("CycleEngine run loop", () => {
     }
 
     const exe = engine.getState().history.find((h) => h.phase === "EXECUTE");
-    expect(exe?.verdict).toBe("blocked");
+    // The phase THREW — no gate ran — so it records an error, not a verdict. It used
+    // to say `blocked`, which invented a judgment out of a runtime failure and, with
+    // retries, produced four identical "blocked" entries from one failing call.
+    expect(exe?.verdict).toBeUndefined();
+    expect(exe?.summary).toMatch(/errored/);
     expect(exe?.summary).not.toBe("");
   });
 
@@ -1446,11 +1452,44 @@ describe("gateDecision", () => {
     });
   });
 
-  it("judges a warning or blocked marker to extract structured action items", () => {
-    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning" }).judge).toBe(true);
-    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "blocked" }).judge).toBe(true);
+  it("trusts the report's own marker instead of re-asking the model", () => {
+    // The role already runs on the judge model (ADR-80): asking it to confirm its
+    // own verdict is a second call that can only make the verdict worse, and a
+    // warning paid a full turn for it — the turn where a run was seen hanging with
+    // its report already written. Structured remediation comes from the thinker
+    // diagnosing a BLOCKED gate, not from a second opinion on the marker.
+    for (const marker of ["pass", "warning", "blocked"] as const) {
+      expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: marker })).toEqual({
+        verdict: marker,
+        judge: false,
+      });
+    }
   });
 
+
+  it("pays the second call only where it buys an independent read", () => {
+    // The judge role already writes REVIEW/SECURE_CHECK, so a second call there
+    // asks the author to grade itself. TEST_MODULE runs on the EXECUTOR, so the
+    // same call is a different model reading the author's work — and it can
+    // escalate the marker (mergeAuditVerdict takes the more severe of the two).
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning", role: "judge" })).toEqual({
+      verdict: "warning",
+      judge: false,
+    });
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "blocked", role: "judge" })).toEqual({
+      verdict: "blocked",
+      judge: false,
+    });
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning", role: "executor" })).toEqual({
+      verdict: "warning",
+      judge: true,
+    });
+    // A missing marker always costs a turn: nothing was stated at all.
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: null, role: "judge" })).toEqual({
+      verdict: "blocked",
+      judge: true,
+    });
+  });
   it("fails closed on a missing marker", () => {
     expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: null })).toEqual({
       verdict: "blocked",
@@ -1622,4 +1661,129 @@ describe("COMMIT_ALL mode", () => {
     expect(outcome.reason).toBe("completed");
     expect(prompts.some((p) => p.includes("atomic commits"))).toBe(true);
   });
+
+  it("stops retrying a phase that fails the same way twice", async () => {
+    // Found live: four REVIEW attempts 30 ms apart, all "Tool result has empty
+    // content". The retry budget is for a transient provider fault; an error that
+    // reproduces in milliseconds only multiplies failure entries and billed calls.
+    let calls = 0;
+    const client = makeClient(async () => {
+      calls += 1;
+      throw new Error("Tool result has empty content");
+    });
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ maxRetries: 4, onlyPhase: "TEST_MODULE" }),
+      client,
+      plan: makePlan(),
+    });
+    const off = events.on("decision", () => engine.resolveDecision("abort"));
+    try {
+      await engine.run();
+    } finally {
+      off();
+    }
+
+    // Two attempts, not five: the second proved the failure is deterministic.
+    expect(calls).toBe(2);
+  }, 20_000);
+});
+
+describe("deferred findings", () => {
+  it("keeps the findings of a warning that let the run continue", async () => {
+    // A warning does not block, so nothing would ever read what it complained
+    // about: the findings lived in the report prose and died there. They now ride
+    // on the history entry, which is what `PROGRESS.md` renders as "deferred".
+    const client = {
+      session: {
+        create: async () => ({ id: "ses_test" }),
+        get: async () => ({}),
+        abort: async () => {},
+        prompt: async (params: Record<string, unknown>) => {
+          const body = params.body as { parts?: Array<{ text?: string }> } | undefined;
+          const text = body?.parts?.[0]?.text ?? "";
+          let reply = "REPORT\n\n### Audit status: 🟢 PASS";
+          if (isValidateStepPrompt(text)) {
+            reply = VALIDATE_STEP_PASS_REPORT;
+          } else if (/code review/i.test(text)) {
+            reply = [
+              "REVIEW",
+              "",
+              "### Findings",
+              "- [MINOR] the validator does not anchor its regex",
+              "- [MINOR] two docs still describe the old install path",
+              "",
+              "### Audit status: 🟡 WARNING",
+            ].join("\n");
+          }
+          return { info: { id: "msg", error: undefined }, parts: [{ type: "text", text: reply }] };
+        },
+      },
+    } as unknown as OpencodeClient;
+
+    const engine = new CycleEngine({ cfg: makeCfg(), client, plan: makePlan() });
+    const outcome = await engine.run();
+
+    expect(outcome.reason).toBe("completed");
+    const entry = engine.getState().history.find((h) => h.phase === "REVIEW");
+    expect(entry?.verdict).toBe("warning");
+    expect(entry?.findings).toEqual([
+      "[MINOR] the validator does not anchor its regex",
+      "[MINOR] two docs still describe the old install path",
+    ]);
+  }, 20_000);
+});
+
+describe("every profile runs, not only huginn", () => {
+  // The cycle was exercised on huginn; a change to the gate, to the diagnosis or to
+  // the read-only rule has to hold for the six siblings too. Each one is driven end
+  // to end with a client that answers PASS to everything, which is the cheapest way
+  // to prove the pipeline is wired and reaches COMMIT_ALL.
+  const passingClient = () =>
+    ({
+      session: {
+        create: async () => ({ id: "ses_test" }),
+        get: async () => ({}),
+        abort: async () => {},
+        prompt: async (params: Record<string, unknown>) => {
+          const body = params.body as { parts?: Array<{ text?: string }> } | undefined;
+          const text = body?.parts?.[0]?.text ?? "";
+          let reply = "REPORT\n\n### Audit status: 🟢 PASS";
+          if (isValidateStepPrompt(text)) reply = VALIDATE_STEP_PASS_REPORT;
+
+          return { info: { id: "msg", error: undefined }, parts: [{ type: "text", text: reply }] };
+        },
+      },
+    }) as unknown as OpencodeClient;
+
+  for (const profile of PROFILE_NAMES) {
+    it(`completes the ${profile} profile`, async () => {
+      const engine = new CycleEngine({
+        cfg: makeCfg({ profile, maxRetries: 1 }),
+        client: passingClient(),
+        plan: makePlan(),
+      });
+      const outcome = await engine.run();
+      expect(outcome.reason, profile).toBe("completed");
+
+      const history = engine.getState().history;
+      // The expectation is written HERE, not read from the profile: deriving it
+      // from `phasesForProfile` would pass even if a profile silently dropped a
+      // phase, because the same bug would feed both sides. A change to a profile
+      // now has to be a deliberate change to this table.
+      const EXPECTED: Record<ProfileName, PhaseName[]> = {
+        huginn: ["SPEC_AUDIT", "EXECUTE", "VERIFY", "VALIDATE_STEP", "TEST_MODULE", "SECURE_CHECK", "REVIEW", "DOC_SYNC", "COMMIT_ALL"],
+        sdd: ["SPEC_AUDIT", "EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "REVIEW", "DOC_SYNC", "VERIFY", "COMMIT_ALL"],
+        odd: ["EXECUTE", "TEST_MODULE", "VERIFY", "COMMIT_ALL"],
+        rdd: ["EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "VERIFY", "COMMIT_ALL"],
+        "strict-tdd": ["TEST_MODULE", "EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "VERIFY", "COMMIT_ALL"],
+        quality: ["EXECUTE", "VERIFY", "TEST_MODULE", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW", "DOC_SYNC", "COMMIT_ALL"],
+        lite: ["EXECUTE", "VERIFY", "COMMIT_ALL"],
+      };
+      expect([...phasesForProfile(profile)], profile).toEqual(EXPECTED[profile]!);
+      for (const phase of new Set(EXPECTED[profile]!)) {
+        expect(history.some((h) => h.phase === phase), `${profile}: ${phase}`).toBe(true);
+      }
+    }, 30_000);
+  }
 });

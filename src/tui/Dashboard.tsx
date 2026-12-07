@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import type { CycleEngine } from "../engine/cycle";
 import type { RunConfig } from "../config";
@@ -7,10 +7,13 @@ import type { PhaseResult, DecisionRequest, DecisionChoice, Verdict } from "../e
 import { formatDurationSec, formatDurationTerse, formatUsage, verdictIcon, verdictToken } from "../format";
 import { MarkdownBlock, markdownBlockRows, renderSegments, type MdSegment } from "./markdown";
 import { useTerminalSize } from "./useTerminalSize";
-import type { PromotionRecord } from "../state/schema";
+import type { HistoryEntry, PromotionRecord } from "../state/schema";
 import { phasesForProfile, type ProfileName } from "../engine/profiles";
+import { concurrentStages } from "../engine/phaseGraph";
+import type { PhaseName } from "../engine/types";
 import { sanitizeTerminalText } from "../util/text";
 import { THEME, mcpStatusToken } from "./theme.js";
+import { headerRoleCells } from "./sessionContext.js";
 import { TWO_RAVENS, ravenBlink, ravenMood, type RavenMood } from "../brand.js";
 import { idleAgentPhrase } from "./feedback.js";
 import { EVIDENCE_GLYPHS, STATUS_GLYPHS } from "./glyphs.js";
@@ -132,6 +135,15 @@ interface UiState {
   /** Outcome of integrating the iteration's sandbox (ADR-48); shown when it failed. */
   promotion?: PromotionRecord;
   verbose: boolean;
+  /**
+   * Verdicts recorded so far, by phase.
+   *
+   * A phase's report reaches the panel at `phaseEnd`, which fires before its gate
+   * decides, and in a concurrent stage the verdicts of several phases arrive out of
+   * order. Keeping them by phase lets the report pill show the right one whichever
+   * phase is on screen.
+   */
+  verdicts: Record<string, Verdict | undefined>;
 }
 
 /** One bar from an already computed percent, so the header never divides twice. */
@@ -141,6 +153,120 @@ export function renderProgressBar(percent: number, width = 16): string {
   const empty = width - filled;
   return `[${"█".repeat(filled)}${"░".repeat(empty)}] ${Math.round(pct * 100)}%`;
 }
+
+/**
+ * The phase map a resumed run starts with.
+ *
+ * `history` is what the previous run persisted: one entry per finished phase, with
+ * its verdict. The dashboard used to ignore it and open with an empty map, so a
+ * run resumed at `REVIEW` painted `EXECUTE`, `VERIFY`, `TEST_MODULE` and the rest
+ * as never-run and its progress bar read 0% on an iteration that was mostly done.
+ *
+ * Only entries of the iteration the run resumes into count: the bar is per
+ * iteration (`runProgressFraction`), so phases from earlier ones would claim work
+ * this iteration has not done. A later entry wins for the same phase — that is the
+ * retry that finally passed.
+ */
+export function seedPhases(
+  history: readonly HistoryEntry[] | undefined,
+  iteration: number,
+): UiState["phases"] {
+  const phases: UiState["phases"] = {};
+  // A state file written before `history` existed, or a test double that omits it,
+  // is "nothing recorded yet" — never a crash on the first frame.
+  if (!Array.isArray(history)) return phases;
+  for (const entry of history) {
+    if (entry.iteration !== iteration) continue;
+    if (entry.verdict === undefined) continue;
+    phases[entry.phase] = {
+      verdict: entry.verdict,
+      attempt: entry.attempt,
+      // The recorded duration, when both stamps are usable: a resumed run cannot
+      // re-derive it, and showing the phase as instantly fast would be a lie.
+      ...(durationOf(entry) !== undefined ? { durationMs: durationOf(entry) } : {}),
+    };
+  }
+  return phases;
+}
+
+/** How long a recorded phase took, when both timestamps parse. */
+function durationOf(entry: HistoryEntry): number | undefined {
+  const start = Date.parse(entry.startedAt);
+  const end = Date.parse(entry.finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return end - start;
+}
+
+
+/**
+ * The groups of phases a profile runs as one concurrent stage, in rail order.
+ *
+ * Derived from the SAME policy the engine uses (`concurrentStages` over the
+ * profile's read-only steps), never from a list written here: if a profile changes,
+ * the rail changes with it. A group of one is omitted — there is nothing to mark.
+ */
+/**
+ * The suffix a rail row carries when its phase belongs to a concurrent stage.
+ *
+ * The first member says "together" and the rest only carry the mark, so the group
+ * reads as one block: `VALIDATE_STEP ⫴ together` / `SECURE_CHECK ⫴` / `REVIEW ⫴`.
+ * A phase in no group gets nothing, and a group of one never happens (the engine
+ * only groups two or more).
+ */
+/**
+ * What the header calls "active": every phase currently in flight, in rail order.
+ *
+ * A concurrent stage runs several at once, so naming one of them is a half-truth —
+ * and naming the LAST one to announce itself, as the header did, is worse: it reads
+ * as "this is the only thing running" even when three are. Ordered by the profile's
+ * own sequence so the list does not jump around between renders.
+ *
+ * A phase counts as running when it announced itself and has not been given a
+ * verdict yet. A finished phase is excluded, which is what keeps the header and the
+ * rail telling the same story.
+ */
+export function runningPhases(
+  phases: Record<string, PhaseStatus>,
+  order: readonly string[],
+  currentPhase: string,
+): string[] {
+  const running = order.filter((phase) => {
+    const state = phases[phase];
+    return state !== undefined && state.startedAt !== undefined && state.verdict === undefined;
+  });
+  // A phase the profile no longer lists (a FIX turn, or a name from an older state
+  // file) still earns a mention rather than vanishing from the header.
+  if (currentPhase !== "" && !order.includes(currentPhase)) {
+    const state = phases[currentPhase];
+    if (state?.startedAt !== undefined && state.verdict === undefined) running.push(currentPhase);
+  }
+  return running;
+}
+
+
+export function concurrentMarker(groups: readonly string[][], phase: string): string | undefined {
+  const group = groups.find((candidate) => candidate.includes(phase));
+  if (group === undefined || group.length < 2) return undefined;
+  return group[0] === phase ? " ⫴ together" : " ⫴";
+}
+
+
+export function concurrentGroups(profile?: ProfileName): string[][] {
+  const steps = [...new Set<string>(phasesForProfile(profile))].map((phase) => ({
+    phase: phase as PhaseName,
+    readOnly: READ_ONLY_PHASES.has(phase),
+  }));
+  return concurrentStages(steps).map((stage) => stage.map((step) => step.phase));
+}
+
+/** Phases that may run together: the same four the engine guards as read-only. */
+const READ_ONLY_PHASES: ReadonlySet<string> = new Set([
+  "SPEC_AUDIT",
+  "VALIDATE_STEP",
+  "SECURE_CHECK",
+  "REVIEW",
+]);
+
 
 export function Dashboard({
   engine,
@@ -210,10 +336,22 @@ export function Dashboard({
       phaseStartedAt: Date.now(),
       runStartedAt: Date.now(),
       paused: false,
-      phases: {},
+      // A resumed run already has a history, and the dashboard used to start from
+      // an empty phase map: the steps that finished *before* the resume stayed
+      // unmarked and the header's bar showed 0% on a half-done iteration. Seed
+      // from what the state already recorded so the screen tells the truth from
+      // the first frame.
+      phases: seedPhases(st.history, st.currentIteration),
       streamTotalChars: 0,
       logs: initialLogs,
       verbose: false,
+      // The persisted history is the only record of verdicts from a previous run;
+      // the pill needs them as soon as the dashboard mounts.
+      verdicts: Object.fromEntries(
+        (Array.isArray(st.history) ? st.history : [])
+          .filter((entry) => entry.verdict !== undefined)
+          .map((entry) => [entry.phase, entry.verdict]),
+      ),
     };
   });
 
@@ -341,7 +479,12 @@ export function Dashboard({
           totalIterations: e.totalIterations,
           iterationTitle: e.title,
           iterationModules: e.modules ?? [],
-          phases: {},
+          // Re-seed instead of clearing. `iterationStart` fires on the resumed
+          // iteration too, so an unconditional `phases: {}` used to erase exactly
+          // what the initial state had just seeded — the steps that finished before
+          // the resume went unmarked again and the bar fell back to 0%. A *new*
+          // iteration clears, because none of its phases have run yet.
+          phases: seedPhases(engine.getState().history, e.iteration),
         }));
       }),
       events.on("phaseStart", (e) => {
@@ -416,6 +559,17 @@ export function Dashboard({
               durationMs: e.durationMs,
             },
           },
+          // `phaseEnd` fires inside `runOnce`, before the gate has decided, so the
+          // report it carried had no verdict yet — the panel said `verdict: n/a`
+          // while the phase list beside it showed the real one. The verdict arrives
+          // here, one event later; stamp it onto the report already on screen.
+          //
+          // In a concurrent stage the two streams INTERLEAVE: several phases reach
+          // `phaseEnd` before any verdict arrives, so the report on screen is often a
+          // different phase's. Stamping only when the phase matches left the visible
+          // report permanently `unrecorded`; the verdict is kept per phase instead,
+          // and the pill resolves whichever report it is showing against that map.
+          verdicts: { ...s.verdicts, [e.phase]: e.verdict },
         }));
       }),
       events.on("decision", (req) => setUi((s) => ({ ...s, decision: req }))),
@@ -715,6 +869,8 @@ export function Dashboard({
         iterationTitle={ui.iterationTitle}
         modules={ui.iterationModules}
         currentPhase={ui.currentPhase}
+        phases={ui.phases}
+        profile={cfg.profile}
         paused={ui.paused}
         totalElapsed={totalElapsed}
         phaseElapsed={phaseElapsed}
@@ -733,6 +889,7 @@ export function Dashboard({
               phases={ui.phases}
               currentPhase={ui.currentPhase}
               phaseElapsed={phaseElapsed}
+              now={now}
               spinner={spinner}
               height={middleHeight}
               profile={cfg.profile}
@@ -786,7 +943,9 @@ export function Dashboard({
         />
       ) : null}
 
-      {ui.lastReport && !ui.decision && <ReportPill report={ui.lastReport} />}
+      {ui.lastReport && !ui.decision && (
+        <ReportPill report={ui.lastReport} verdicts={ui.verdicts} />
+      )}
 
       <FooterBar
         paused={ui.paused}
@@ -807,6 +966,8 @@ function HeaderCard({
   iterationTitle,
   modules,
   currentPhase,
+  phases,
+  profile,
   paused,
   totalElapsed,
   phaseElapsed,
@@ -825,6 +986,10 @@ function HeaderCard({
   iterationTitle: string;
   modules: string[];
   currentPhase: string;
+  /** Per-phase state, so the header can name every phase currently in flight. */
+  phases: Record<string, PhaseStatus>;
+  /** The active profile: it owns the rail order the header reuses. */
+  profile?: ProfileName;
   paused: boolean;
   totalElapsed: number;
   phaseElapsed: number;
@@ -871,22 +1036,38 @@ function HeaderCard({
 
   const modulesLine = headerValue(modules.join(", "), Math.max(8, rowWidth - "modules: ".length - 2));
 
-  const phaseLabel = "Active Phase: ";
+  // Several phases can be in flight at once (a concurrent stage), so the header
+  // names them all instead of whichever announced itself last.
+  const active = runningPhases(phases, [...new Set<string>(phasesForProfile(profile))], currentPhase);
+  const activeLabel = active.length > 1 ? "Active Phases: " : "Active Phase: ";
   const durationLabel = ` (${formatDurationSec(phaseElapsed)})`;
-  const phaseBudget = Math.max(6, Math.min(22, Math.floor(rowWidth * 0.24)));
-  const safePhase = headerValue(currentPhase, phaseBudget);
-  const usedLeft = phaseLabel.length + safePhase.length + durationLabel.length;
-  // Models live in the right cell of the phase row: labels + both ids must fit.
-  const modelLabels = "thinker: ".length + " · executor: ".length;
-  const modelRoom = rowWidth - usedLeft - gap - modelLabels - 2;
-  const bothModels = modelRoom >= 16;
-  const modelBudget = Math.max(4, bothModels ? Math.ceil(modelRoom / 2) : 0);
-  const thinkerName = (cfg.thinker ?? "").split("/").pop() ?? "";
-  const executorName = (cfg.executor ?? "").split("/").pop() ?? "";
-  const safeThinker = bothModels ? headerValue(thinkerName, modelBudget) : "";
-  const executorBudget = modelRoom - safeThinker.length;
-  const safeExecutor =
-    bothModels && executorBudget >= 4 ? headerValue(executorName, executorBudget) : "";
+  const phaseBudget = Math.max(6, Math.min(52, Math.floor(rowWidth * 0.42)));
+  const safePhase = headerValue(active.length > 0 ? active.join(", ") : currentPhase, phaseBudget);
+  const usedLeft = activeLabel.length + safePhase.length + durationLabel.length;
+  // Models live in the right cell of the phase row. The three ROLES are what the
+  // cycle actually runs (ADR-80) — the judge is not decoration, it is the model
+  // that reviews the increment — so the run header paints the same cells the live
+  // console does, through the same pure layout function. Only the *short* id is
+  // shown (the provider prefix is the same for every role), which is what this
+  // row always did; `headerRoleCells` owns the budget and the "judge follows the
+  // executor" collapse.
+  const roleRoom = Math.max(0, rowWidth - usedLeft - gap);
+  const shortId = (reference: string | undefined): string =>
+    (reference ?? "").split("/").pop() ?? "";
+  const roleCells = headerRoleCells(
+    [
+      { role: "thinker", model: shortId(cfg.thinker), ...(cfg.reasoning?.thinker ? { effort: cfg.reasoning.thinker } : {}) },
+      { role: "executor", model: shortId(cfg.executor), ...(cfg.reasoning?.executor ? { effort: cfg.reasoning.executor } : {}) },
+      {
+        role: "judge",
+        model: shortId(cfg.judge ?? cfg.executor),
+        ...(cfg.reasoning?.judge ? { effort: cfg.reasoning.judge } : {}),
+        ...(shortId(cfg.judge ?? cfg.executor) === shortId(cfg.executor) ? { inherits: true } : {}),
+      },
+    ],
+    roleRoom,
+    gap,
+  );
 
   const rows: React.ReactNode[][] = [
     [
@@ -935,27 +1116,23 @@ function HeaderCard({
 
   rows.push([
     <>
-      <Text color={THEME.muted}>{phaseLabel}</Text>
+      <Text color={THEME.muted}>{activeLabel}</Text>
       <Text bold color={isFix ? THEME.thinker : THEME.info} wrap="truncate">
         {safePhase}
       </Text>
       <Text color={THEME.muted}>{durationLabel}</Text>
     </>,
-    ...(safeThinker
-      ? [
-          <>
-            <Text color={THEME.muted}>thinker: </Text>
-            <Text color={THEME.thinker} wrap="truncate">
-              {safeThinker}
-            </Text>
-            {safeExecutor ? (
-              <Text key="executor" color={THEME.info} wrap="truncate">
-                {` · executor: ${safeExecutor}`}
-              </Text>
-            ) : null}
-          </>,
-        ]
-      : []),
+    ...roleCells.map((cell) => (
+      <React.Fragment key={cell.role}>
+        <Text color={THEME.muted}>{cell.label}</Text>
+        <Text color={THEME[cell.role]} wrap="truncate">
+          {cell.model}
+          {cell.effort ? ` · ${cell.effort}` : null}
+          {cell.sharedWith ? ` · ${cell.sharedWith}` : null}
+          {cell.sharedEffort ? ` · ${cell.sharedEffort}` : null}
+        </Text>
+      </React.Fragment>
+    )),
   ]);
 
   return <RavenHeader plan={plan} rows={rows} mood={mood} blink={blink} />;
@@ -965,6 +1142,7 @@ function PipelineCard({
   phases,
   currentPhase,
   phaseElapsed,
+  now,
   spinner,
   height,
   profile,
@@ -974,6 +1152,8 @@ function PipelineCard({
   phases: Record<string, PhaseStatus>;
   currentPhase: string;
   phaseElapsed: number;
+  /** Wall clock for this frame, so each running phase shows its OWN elapsed time. */
+  now: number;
   spinner: string;
   height?: number;
   /** The active methodology profile — it owns the order, not this panel. */
@@ -1007,6 +1187,11 @@ function PipelineCard({
     displayPhases.push(currentPhase);
   }
 
+  // The concurrent stage each phase belongs to, if any.
+  const groups = concurrentGroups(profile).filter((group) => group.length > 1);
+  const groupOf = (phase: string): string[] | undefined =>
+    groups.find((group) => group.includes(phase));
+
   // Constrain visible phase items to available card height
   const maxItems = height ? Math.max(2, height - cardChrome("secondary").rows) : displayPhases.length;
   let itemsToRender = displayPhases;
@@ -1032,16 +1217,26 @@ function PipelineCard({
         const st = phases[name];
         const isCurrent = name === currentPhase;
         const isFix = name.startsWith("FIX");
+        // Same definition the header uses: announced and not yet judged. `undefined`
+        // means it has not started, so it stays a pending dot.
+        const running =
+          st !== undefined && st.startedAt !== undefined && st.verdict === undefined
+            ? st.startedAt
+            : undefined;
 
         let icon: string = STATUS_GLYPHS.pending;
         let color: string | undefined = THEME.muted;
         let badge = "";
 
-        if (isCurrent) {
-          icon = spinner;
-          color = isFix ? THEME.thinker : THEME.accentStrong;
-          badge = `(${formatDurationSec(phaseElapsed)})`;
-        } else if (st?.verdict) {
+        // A phase that already has a verdict is DONE, even if it is still the last
+        // one to have announced itself. Found live: SECURE_CHECK passed and the rail
+        // kept painting the spinner and a running clock over it, because `isCurrent`
+        // was tested first — and in a concurrent stage `currentPhase` stays on the
+        // last phase to start until another one does. The verdict now wins.
+        //
+        // A retry is safe from this: `phaseStart` REPLACES the entry with
+        // `{ attempt, startedAt }`, so a re-run has no verdict until it earns one.
+        if (st?.verdict) {
           icon = verdictIcon(st.verdict);
           color = THEME[verdictToken(st.verdict)];
           badge =
@@ -1054,6 +1249,14 @@ function PipelineCard({
                 : st.verdict === "blocked"
                   ? "blocked"
                   : "skip";
+        } else if (running !== undefined) {
+          // EVERY phase in flight gets the spinner, not only the last one to
+          // announce itself: a concurrent stage runs several, and showing one
+          // spinner beside two "pending" dots said the wrong thing about work that
+          // was already happening. Each carries its OWN elapsed time.
+          icon = spinner;
+          color = isFix ? THEME.thinker : THEME.accentStrong;
+          badge = `(${formatDurationSec(Math.max(0, now - running))})`;
         }
 
         // The pipeline reads as a journey, not a list: every phase hangs off the
@@ -1061,6 +1264,11 @@ function PipelineCard({
         // the status glyph (the spinner) that says where the run actually is.
         const isLast = index === itemsToRender.length - 1;
         const rail = isFix ? "   └─ " : ` ${isLast ? "└─" : "├─"} `;
+        // Phases the profile runs as ONE concurrent stage share a bracket, so the
+        // rail says out loud what the engine already does. Without it a reader had
+        // no way to tell two phases running together from two running in a row, and
+        // the only evidence was a log line that scrolls away.
+        const marker = concurrentMarker(groups, name);
         return (
           <Box key={name} justifyContent="space-between">
             <Text color={color} wrap="truncate">
@@ -1069,6 +1277,7 @@ function PipelineCard({
               <Text bold={isCurrent}>
                 {`${name.padEnd(13)}${EVIDENCE_GLYPHS[evidenceClassForPhase(name)]}`}
               </Text>
+              {marker ? <Text color={THEME.muted}>{marker}</Text> : null}
             </Text>
             <Text dimColor={THEME.colorEnabled && !isCurrent} color={color}>
               {st?.attempt && st.attempt > 1 ? `[att ${st.attempt}] ` : ""}
@@ -1252,15 +1461,26 @@ export function LogsCard({
   );
 }
 
-function ReportPill({ report }: { report: PhaseResult }) {
-  const v = report.verdict;
-  const color = v ? THEME[verdictToken(v)] : THEME.danger;
-  const mark = v ? verdictIcon(v) : STATUS_GLYPHS.blocked;
+function ReportPill({
+  report,
+  verdicts,
+}: {
+  report: PhaseResult;
+  /** Verdicts recorded so far, by phase — the report's own may not have arrived yet. */
+  verdicts: Record<string, Verdict | undefined>;
+}) {
+  const v = report.verdict ?? verdicts[report.phase];
+  // A turn with no verdict is not a failure and must not be painted as one: it is
+  // a turn that recorded nothing (an old state file, or a bookkeeping entry written
+  // before the engine always named one). Say "unrecorded" instead of the `n/a` that
+  // reads as a broken run.
+  const color = v ? THEME[verdictToken(v)] : THEME.muted;
+  const mark = v ? verdictIcon(v) : STATUS_GLYPHS.pending;
   return (
     <Box marginTop={0} paddingX={1}>
       <Text color={THEME.muted}>Last result: </Text>
       <Text color={color}>
-        {mark} <Text bold>{report.phase}</Text> · verdict: <Text bold>{report.verdict ?? "n/a"}</Text> · model: {report.model}
+        {mark} <Text bold>{report.phase}</Text> · verdict: <Text bold>{v ?? "unrecorded"}</Text> · model: {report.model}
       </Text>
     </Box>
   );

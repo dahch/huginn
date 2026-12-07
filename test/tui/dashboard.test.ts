@@ -2,7 +2,7 @@ import React from "react";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "./inkRender";
-import { capStreamRows, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, StreamCard } from "../../src/tui/Dashboard";
+import { capStreamRows, concurrentGroups, concurrentMarker, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, runningPhases, StreamCard } from "../../src/tui/Dashboard";
 import { runLiveTui, runTui } from "../../src/tui/app";
 import { events } from "../../src/engine/engineEvents";
 import type { CycleEngine } from "../../src/engine/cycle";
@@ -820,6 +820,182 @@ describe("run dashboard controls", () => {
     expect(nextStreamMaximized(false)).toBe(true);
   });
 
+  it("shows the verdict of the report on screen, not n/a", async () => {
+    // The regression: `phaseEnd` fires inside `runOnce`, BEFORE the gate decides,
+    // so the report it carries has no verdict yet. The dashboard stored that
+    // snapshot, and `verdict` (one event later) only updated the phase list — so
+    // the pill said `verdict: n/a` while the list beside it showed the real one.
+    const harness = await mountRun(createEngine());
+    const at = new Date().toISOString();
+    events.emit("phaseEnd", {
+      result: {
+        iteration: 1,
+        phase: "SECURE_CHECK",
+        attempt: 1,
+        model: "a/b",
+        sessionId: "s",
+        messageId: "m",
+        summary: "audited",
+        raw: "### Audit status: 🟢 PASS",
+        startedAt: at,
+        finishedAt: at,
+      },
+    });
+    await tick(60);
+    // The engine decides afterwards and says so on its own event.
+    events.emit("verdict", { iteration: 1, phase: "SECURE_CHECK", verdict: "pass", attempt: 1 });
+    await tick(120);
+    harness.unmount();
+
+    const output = harness.output();
+    expect(output).toContain("Last result:");
+    expect(output).toContain("SECURE_CHECK");
+    expect(output).toContain("pass");
+    expect(output).not.toContain("n/a");
+    expect(output).not.toContain("unrecorded");
+  });
+
+  it("marks the phases a resumed run already finished, and the bar reports them", async () => {
+    // Resuming used to open with an empty phase map, so every step that finished
+    // *before* the resume stayed unmarked and the header bar read 0% on a
+    // half-done iteration. The history is what the previous run persisted.
+    const at = new Date("2026-12-06T21:00:00Z").toISOString();
+    const done = ["EXECUTE", "VERIFY", "TEST_MODULE"];
+    const engine = createEngine({
+      getState: () => ({
+        currentIteration: 1,
+        currentPhase: "VALIDATE_STEP",
+        history: done.map((phase) => ({
+          iteration: 1,
+          phase,
+          attempt: 1,
+          verdict: "pass" as const,
+          model: "a/b",
+          sessionId: "s",
+          messageId: "m",
+          summary: "done",
+          startedAt: at,
+          finishedAt: at,
+        })),
+      }),
+    });
+    const harness = await mountRun(engine);
+    await tick(80);
+    harness.unmount();
+
+    const output = harness.output();
+    for (const phase of done) expect(output).toContain(phase);
+    expect(output).not.toContain("0%");
+  });
+
+  it("keeps the finished phases marked after iterationStart on a resumed run", async () => {
+    // `iterationStart` fires on the resumed iteration too, and its handler used to
+    // reset the phase map unconditionally — erasing exactly what the initial state
+    // had just seeded. Every finished step went unmarked again and the bar fell
+    // back to 0%, which is the bug a user sees on every resume.
+    const at = new Date("2026-12-06T21:00:00Z").toISOString();
+    const done = ["EXECUTE", "VERIFY", "TEST_MODULE"];
+    const history = done.map((phase) => ({
+      iteration: 1,
+      phase,
+      attempt: 1,
+      verdict: "pass" as const,
+      model: "a/b",
+      sessionId: "s",
+      messageId: "m",
+      summary: "done",
+      startedAt: at,
+      finishedAt: at,
+    }));
+    const engine = createEngine({
+      getState: () => ({ currentIteration: 1, currentPhase: "VALIDATE_STEP", history }),
+    });
+    const harness = await mountRun(engine);
+    // The engine announces the resumed iteration, exactly as a real run does.
+    events.emit("iterationStart", {
+      iteration: 1,
+      totalIterations: 1,
+      title: "Guard Odrerir license metadata",
+    });
+    await tick(120);
+    harness.unmount();
+
+    const output = harness.output();
+    // The completed phases are still marked, and the bar still counts them.
+    for (const phase of done) expect(output).toContain(phase);
+    expect(output).not.toContain("0%");
+  });
+
+  it("marks a phase as passed even while it is still the last one to start", async () => {
+    // Found live: SECURE_CHECK passed, the footer said "✓ SECURE_CHECK · verdict:
+    // pass", and the rail kept the spinner and a running clock over it. In a
+    // concurrent stage `currentPhase` stays on the last phase to announce itself
+    // until another does, so `isCurrent` used to win over a verdict that existed.
+    const harness = await mountRun(createEngine());
+    const at = new Date().toISOString();
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "SECURE_CHECK", attempt: 7 });
+    await tick(60);
+    events.emit("phaseEnd", {
+      result: {
+        iteration: 1,
+        phase: "SECURE_CHECK",
+        attempt: 7,
+        model: "a/b",
+        sessionId: "s",
+        messageId: "m",
+        summary: "clean",
+        raw: "### Audit status: 🟢 PASS",
+        startedAt: at,
+        finishedAt: at,
+      },
+    });
+    events.emit("verdict", { iteration: 1, phase: "SECURE_CHECK", verdict: "pass", attempt: 7, durationMs: 346_000 });
+    await tick(140);
+    harness.unmount();
+
+    const output = harness.output();
+    // The rail row, not the header ("Active Phase: …") nor the footer pill.
+    const rail = output
+      .split("\n")
+      .find((line) => line.includes("SECURE_CHECK") && /[├└]─/.test(line));
+    expect(rail, "the rail must list SECURE_CHECK").toBeDefined();
+    // A pass earns the check glyph, not the spinner and a running clock.
+    expect(rail).toContain("✓");
+    expect(rail).toContain("[att 7]");
+    expect(rail).not.toContain("(00:00)");
+  });
+
+  it("gives the spinner to every phase in flight, not only the last one", async () => {
+    // A concurrent stage runs several phases at once, and the rail showed the
+    // spinner on one of them while the others — genuinely running — kept the
+    // pending dot. The header already named them all; the rail has to agree.
+    const harness = await mountRun(createEngine());
+    events.emit("iterationStart", { iteration: 1, totalIterations: 1, title: "t" });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "VALIDATE_STEP", attempt: 7 });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "SECURE_CHECK", attempt: 8 });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "REVIEW", attempt: 7 });
+    await tick(140);
+    harness.unmount();
+
+    const rows = harness
+      .output()
+      .split("\n")
+      .filter((line) => /[├└]─/.test(line) && /VALIDATE_STEP|SECURE_CHECK|REVIEW/.test(line));
+    // The header switches to the plural and names the group (it truncates to the
+    // column budget, so assert the shape, not the full list).
+    const output = harness.output();
+    expect(output).toContain("Active Phases:");
+    expect(output).toMatch(/Active Phases:.*VALIDATE_STEP/);
+    // …and the rail spins on each one it draws. The card crops to its height, so
+    // the assertion is "every drawn in-flight row spins", not "three rows exist".
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    for (const row of rows) {
+      expect(row, row.trim()).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+      expect(row, row.trim()).not.toMatch(/·\s+[├└]─/);
+    }
+    // The decisive one: SECURE_CHECK is NOT the current phase, and it spins anyway.
+    expect(rows.some((row) => row.includes("SECURE_CHECK"))).toBe(true);
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {
@@ -1030,4 +1206,51 @@ describe("run dashboard output panel: transcript mode and scrolling", () => {
     expect(output).not.toContain("report-line-39");
     expect(output).toContain("report-line-19");
   });
+
+
+describe("concurrent groups in the rail", () => {
+  it("names the phases a profile runs together, and none when it has no overlap", () => {
+    // Derived from the engine's own policy, not a list kept here: if a profile
+    // changes, the rail changes with it.
+    expect(concurrentGroups("quality")).toEqual([["VALIDATE_STEP", "SECURE_CHECK", "REVIEW"]]);
+    expect(concurrentGroups("huginn")).toEqual([["SECURE_CHECK", "REVIEW"]]);
+    // sdd gained its pair by reordering; the four cheap profiles have none.
+    expect(concurrentGroups("sdd")).toEqual([["VALIDATE_STEP", "REVIEW"]]);
+    for (const profile of ["rdd", "odd", "lite", "strict-tdd"] as const) {
+      expect(concurrentGroups(profile), profile).toEqual([]);
+    }
+  });
+
+
+  it("names every phase in flight, and drops the ones that finished", () => {
+    // A concurrent stage runs several at once: naming only the last one to
+    // announce itself reads as "this is the only thing running" while three are.
+    const phases = {
+      EXECUTE: { attempt: 1, durationMs: 773_000, startedAt: 1, verdict: "pass" as const },
+      VALIDATE_STEP: { attempt: 6, startedAt: 2 },
+      SECURE_CHECK: { attempt: 7, startedAt: 3 },
+      REVIEW: { attempt: 7, startedAt: 4 },
+    };
+    const order = ["EXECUTE", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW"];
+
+    expect(runningPhases(phases, order, "SECURE_CHECK")).toEqual([
+      "VALIDATE_STEP",
+      "SECURE_CHECK",
+      "REVIEW",
+    ]);
+
+    // Once SECURE_CHECK is judged it leaves the list, so the header and the rail
+    // cannot disagree about it: the rail paints ✓, the header stops calling it active.
+    const judged = { ...phases, SECURE_CHECK: { ...phases.SECURE_CHECK, verdict: "pass" as const, durationMs: 346_000 } };
+    expect(runningPhases(judged, order, "SECURE_CHECK")).toEqual(["VALIDATE_STEP", "REVIEW"]);
+  });  it("marks the first member as together and the rest with the same bracket", () => {
+    const groups = concurrentGroups("quality");
+    expect(concurrentMarker(groups, "VALIDATE_STEP")).toBe(" ⫴ together");
+    expect(concurrentMarker(groups, "SECURE_CHECK")).toBe(" ⫴");
+    expect(concurrentMarker(groups, "REVIEW")).toBe(" ⫴");
+    // A sequential phase carries nothing, and a profile with no overlap marks none.
+    expect(concurrentMarker(groups, "EXECUTE")).toBeUndefined();
+    expect(concurrentMarker(concurrentGroups("lite"), "EXECUTE")).toBeUndefined();
+  });
+});
 });

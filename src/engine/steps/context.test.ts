@@ -107,6 +107,26 @@ describe("resolveShellInterpolations (M-3)", () => {
     expect(out).toContain("(git failed:");
   });
 
+
+  it("reports a failed command on ONE line, never the tool manual", () => {
+    // Found live: a prompt built outside a git repository carried forty lines of
+    // `git diff` usage text — every option it accepts — because git answers "not a
+    // repository" with its manual. Those are tokens spent teaching the model a CLI
+    // it is not being asked to use, on top of the failure it already had.
+    const outside = mkdtempSync(join(tmpdir(), "huginn-norepo-"));
+    try {
+      const c = ctx();
+      const out = resolveShellInterpolations(
+        { ...c, projectPath: outside, directory: outside } as StepContext,
+        "Files:\n!`git diff --name-only HEAD~10`\nend",
+      );
+      expect(out).toContain("(git failed:");
+      // Three lines: the label, the single failure line, the trailer.
+      expect(out.split("\n")).toHaveLength(3);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
   it("keeps `(no output)` only for empty output with exit 0", () => {
     commitFiles({ "a.txt": "a" }); // clean working tree
     const out = resolveShellInterpolations(ctx(), "!`git status --short`");

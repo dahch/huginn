@@ -437,7 +437,7 @@ override the detected locations.
 | `--agent <id>` | resolved from config | AI agent runtime (`opencode`, `claude`, `codex`, `omp`, `commandcode`, `qwen`, `kimi`, `pi`, `cursor`, `devin`, `agy`, `mcode`, `mimo`) |
 | `--thinker <m>` | resolved from config (see [Model and Agent configuration](#model-and-agent-configuration)) | the **orchestrator** role: drafts the documents, diagnoses a blocked gate (read-only remediation plan) and decides which read-only stages overlap; it never edits code |
 | `--executor <m>` | resolved from config | model used for execution, gates, applying fixes, docs and commits |
-| `--judge <m>` | follows `--executor` | the **judge** role: runs `REVIEW` and `SECURE_CHECK`, decides what is wrong and writes the structured correction plan the executor applies. Unset keeps the pre-ADR-80 behaviour (the executor) |
+| `--judge <m>` | follows `--executor` | the **judge** role: runs `REVIEW` and `SECURE_CHECK` and states the verdict they reached; a blocked one is diagnosed by the thinker, whose plan the executor applies (ADR-81). Unset keeps the pre-ADR-80 behaviour (the executor) |
 | `--thinker-agent` / `--executor-agent` / `--judge-agent <id>` | run's `--agent` | runtime each role runs on, so one role can use a different agent than the rest |
 | `--reasoning <role>=<level>` | — | thinking level per role (`judge=high`); repeatable, and only honoured where the runtime reports the model accepts one |
 | `--orchestrate` / `--no-orchestrate` | profile's own policy | let the thinker decide which declared-concurrent stages overlap this iteration / keep the static policy |
@@ -773,6 +773,12 @@ delimited as untrusted data), so a one-shot CLI still sees the conversation. `.h
 - **Live Context Panel & Empty-State Hero (`InfoPanel` / `LiveHero`)**: on wide terminals (≥100 columns, with a minimum spare column/row budget) a compact **LIVE CONTEXT** panel sits beside the conversation, grouped into `SESSION` (agent, MCP badge, conversation size), `REPO` (git branch/tree state and worktree sandbox) and `MEMORY` (Muninn counts), with the stage tip anchored to the bottom; a section with no data is omitted, the panel is the environment's only home (the live stage lives in the header badge, and below the width/height threshold the environment is only in `/status`), and it can never push the composer or footer off the frame. An empty conversation renders a raven-branded hero with the first-run guidance instead of a blank card, sliced to the card's real rows and drawn with the same four-rung brand and mood as the header (a short card steps down to the one-row bird rather than dropping its guidance).
 - **Honest Panels**: the old `REFINEMENT CONVERSATION` card is simply **`Conversation`**, and the agent-output (stream) panel **collapses automatically** while the agent has emitted no reasoning/stream content for the session — its rows return to the conversation and it is never shown as an empty bordered box; it expands on the first content. In the live console the log tail follows the same idle rule: it collapses after a minute without a new event, reopens on the next log, advertises every hidden entry in the footer, and only stays open for an error still present in its visible tail. The `run` dashboard's output panel follows the same rule: with no stream content it shows the tail of the last finished phase's **real report**, and before anything has finished an **idle raven state** (the two-ravens mark, Huginn and Muninn, beside a rotating raven-voiced line). Only a runtime that can actually push incremental output (`RuntimeCapabilities.streaming`, i.e. opencode) still reads `LIVE AGENT OUTPUT` and shows the waiting placeholder; every other runtime names itself and states that each phase's report appears when it ends.
 - **One Glyph Language, Single Width**: every phase/status glyph comes from one table (`src/tui/glyphs.ts`), shared by the dashboard and `.harness/PROGRESS.md` — `·` pending, the braille spinner while running, `✓` pass, `!` warning, `✕` blocked, `–` skipped, and the `PROGRESS.md` phase kinds `?` (SPEC_AUDIT) `>` (EXECUTE) `=` (VALIDATE_STEP) `%` (TEST_MODULE) `V` (VERIFY) `#` (SECURE_CHECK) `@` (REVIEW) `~` (DOC_SYNC) `.` (COMMIT_ALL) `&` (REPAIR_PROMOTION), `+` for any other phase (a `FIX_*` row keeps its `└─` indent). The run dashboard's `PIPELINE PHASES` card draws the same glyphs as a rail: the increment is named in the title (`iter n/m`), each phase hangs off `├─`/`└─`, a repair round hangs under the phase it fixes, and the current node keeps its spinner inside the rail — one connector per phase, so the card never grows a row. The decision modal draws its title from the same alphabet (`DECISION_GLYPHS`: `+` approve, `?` question, `!` warning, `*` finished — non-letter marks, so they never read as modal key hints) through the pure `decisionTitle(req)` in `src/tui/decision.ts`, and the feedback voice is `✓` / `!` / `…`, so the surface asking for your attention cannot break the grid either. The MCP badge is mapped onto the same alphabet by `mcpBadgeText` (`MCP: 🟢 2 connected · pi` paints as `MCP: ✓ 2 connected · pi`), and `headerValue` clamps every dynamic header/panel/footer value in display columns, spending the last one on `…` so a cut is never silent. Printable and single-width, so the monospace grid and `NO_COLOR` behaviour hold; the gate marker literals (`### Overall gate: 🟢/🟡/🔴`) are untouched.
+- **Concurrency You Can See (`concurrentGroups` / `concurrentMarker`)**: the run rail derives each
+  profile's concurrent stage from the engine's own policy (`concurrentStages` over the read-only
+  steps) and marks the rows it groups (`VALIDATE_STEP ⫴ together`, then `⫴` for the rest), so two
+  phases running at once are not indistinguishable from two running in sequence. Every phase in
+  flight carries the spinner and its own clock, and the header names them all — `Active Phases:`
+  when there is more than one, each leaving the list the moment its verdict arrives.
 - **Selectable Runtime Picker (`AgentPickerModal`)**: bare `/agent` opens a modal over the runtimes **this machine actually has**, alphabetically, each carrying its resolved binary path; the active runtime is marked. A machine with nothing detected gets the full alphabetical list marked `— not installed` instead of an empty box. `↑`/`↓` (or `j`/`k`) navigate, `Enter` saves the choice for **this project** (`g` for every project, `s` only until you quit) — which is what makes the next `huginn live …` start on the runtime you picked instead of whichever binary PATH detection ranks first. Every key and its consequence is printed in the modal's hint and note, so no action has to be guessed. `Esc` cancels; a failed switch keeps the picker open so another runtime can be chosen immediately. `/agent <id>` still works for power users (session scope).
 - **Agent-Agnostic Questions**: any runtime can ask you a clarifying question through a marked output block; the decision modal renders the real option rows — a digit picks that option verbatim, `Enter` accepts the recommended one, `d` skips and `Esc` aborts (see [Clarifying questions](#clarifying-questions-agent-agnostic)).
 - **Decision Modal Row Budget (`decisionModalHeight`)**: the modal charges the frame its real row cost instead of a constant. Both dashboards derive a `maxRows` budget from what the header, composer, footer, log tail and palette leave, and the modal pays its double border, title and key footer first; a body that does not fit is windowed with `↑`/`↓` and a `… +N · ↑/↓` marker names the hidden rows. A pending decision can therefore never push the composer or footer off an 18-row terminal, and the last-report pill and pipeline cards keep their own floor. The policy is pure and lives in `src/tui/decision.ts` (`decisionTitle`, `decisionBodyRowSpecs`/`decisionKeyRowSpecs`, `planDecisionModal`, `decisionModalHeight`); `src/tui/DecisionModal.tsx` only renders those specs and owns the body scroll, so neither dashboard imports the other's page module and a guard test can compare the reserved height with the rows Ink actually paints. A capped budget below `DECISION_MIN_ROWS` draws nothing rather than a title without the key footer that says what to press.
@@ -961,10 +967,14 @@ huginn-run gate is huginn's own:
    marker on the report, and gates on the structured verdict, never on the model's prose. QA and
    security are not re-run here — they are their own phases.
 5. **TEST_MODULE** — the embedded test-module instruction; the role ends on its own
-   `### Audit status:` line, and the extra "judge" pass only runs when that line is not green.
+   `### Audit status:` line, and because this gate runs on the **executor**, a non-green line is
+   read again by the judge model, which may escalate it (ADR-81).
 6. **SECURE_CHECK** — the embedded security-audit instruction; any breach → fix with the executor until clear.
 7. **REVIEW** — the embedded pre-PR review instruction, given the iteration's **worktree diff** (`git diff HEAD`), the untracked files a diff cannot show, and the committed range since the iteration base; blockers → fix with the executor and re-review. (It used to interpolate `git diff main...HEAD`, which is empty exactly when REVIEW runs, because an iteration's work is uncommitted until `COMMIT_ALL`.)
-8. **DOC_SYNC** — the embedded doc-sync instruction (informative, never blocks).
+8. **DOC_SYNC** — the embedded doc-sync instruction (informative, never blocks). It is scoped to the
+   documents this increment made stale, may only write `*.md` (the policy refuses anything else), and
+   is told not to build or test — that evidence already exists. A default tool budget of 80 calls
+   keeps it from exploring without end; `maxToolCallsPerPhase` raises it (ADR-81).
 9. **COMMIT_ALL** — deterministic by default: huginn derives
    `feat|fix|docs(<scope>): <subject>` from the iteration, with no model turn. `--commit agent`
    restores the model-authored semantic commits.
@@ -985,7 +995,10 @@ retrieval off. `huginn memory decisions` backfills an existing `adr.md` (or `ADR
 
 The auditor phases (`SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW`) are **read-only**: huginn
 hashes the working tree before and after the step and forces BLOCKED if the signature is missing or
-changed, so an audit that wrote to the repository cannot pass a gate.
+changed, so an audit that wrote to the repository cannot pass a gate. Being read-only is also what
+makes them the only phases that may overlap: `huginn` runs `SECURE_CHECK` and `REVIEW` at the same
+time, `quality` runs `VALIDATE_STEP`+`SECURE_CHECK`+`REVIEW`, and `sdd` runs
+`VALIDATE_STEP`+`REVIEW` — see the profile table below.
 
 Every iteration is an **atomic increment**: `COMMIT_ALL` commits deterministically, and after the
 pipeline completes, before promotion, huginn commits anything left uncommitted
@@ -1030,12 +1043,30 @@ deterministic `VERIFY` phase before its commit:
 | Profile | Name | Pipeline |
 |---|---|---|
 | `huginn` | Huginn Cycle (default) | spec-audit → execute → **verify** → validate-step → test-module → secure-check → review → doc-sync → commit-all |
-| `sdd` | Spec-Driven Development | spec-audit → execute → validate-step → test-module → review → doc-sync → **verify** → commit-all, with a spec/design/tasks **preamble** folded into execute and the run committed only after verification |
+| `sdd` | Spec-Driven Development | spec-audit → execute → **test-module → validate-step → review** (`validate-step`+`review` overlap) → doc-sync → **verify** → commit-all, with a spec/design/tasks **preamble** folded into execute and the run committed only after verification |
 | `odd` | Organic-Driven Development | execute → test-module → **verify** → commit-all (lightweight daily changes, no heavy gates) |
 | `rdd` | Receipt-Driven Development | execute → test-module → validate-step → **verify** → commit-all, where verification **freezes a receipt** the commit references |
 | `strict-tdd` | Strict TDD | test-module (**expected to fail**) → execute → test-module → validate-step → **verify** → commit-all, with a **frozen worktree snapshot** recorded as evidence |
 | `quality` | Quality Cycle | execute → **verify** → test-module → validate-step → secure-check → review → doc-sync → commit-all — the quality gates without the whole-document spec audit, for delta-scoped changes |
 | `lite` | Lite Cycle | execute → **verify** → commit-all — the cheapest loop that still leaves a receipt: one model turn, the plan's own commands, one deterministic commit. `odd` when a quick commit is enough, `rdd` when a gate must run, `quality` when security/review/docs are the point |
+
+**Where a profile actually parallelizes (ADR-80).** A concurrent stage is a run of **adjacent**
+`readOnly` phases (`SPEC_AUDIT`, `VALIDATE_STEP`, `SECURE_CHECK`, `REVIEW`), and `planStages`
+groups only *contiguous* runs — so a profile's phase **set**, not the order alone, decides how much
+can overlap. Today:
+
+| profile | overlaps | why |
+|---|---|---|
+| `huginn` | `SECURE_CHECK` + `REVIEW` | the pair ADR-80 shipped |
+| `quality` | `VALIDATE_STEP` + `SECURE_CHECK` + `REVIEW` | the widest stage in the product |
+| `sdd` | `VALIDATE_STEP` + `REVIEW` | it runs the suite before the fidelity audit, like `quality` |
+| `rdd`, `odd`, `lite`, `strict-tdd` | **nothing, by design** | each declares a single read-only phase, so no ordering can overlap anything |
+
+The four deliberate no-parallelism profiles are the cheap and the test-first methodologies: giving
+them a second read-only audit would buy one concurrent stage at the price of a model turn on every
+iteration, which is exactly what `odd`/`lite` exist to avoid. The orchestrator therefore has
+nothing to decide there — and it is not asked (it needs two legal options), rather than paid to
+re-confirm the only one.
 
 - **Selecting it**: `--profile <id>` on `run` and `live`, `"profile"` in `.huginn/config.json`, or
   `huginn config set --profile <id>`. In the live console `/profile` opens the profile picker
@@ -1112,6 +1143,8 @@ needs is written under `<project>/.harness/`:
 - `PROGRESS.md` — human-readable checklist regenerated after every phase. A run whose sandbox could not
   be integrated renders `✕ PROMOTION FAILED — branch <branch> preserved` (naming the backup directory
   when local changes were parked), and `✕ ABORTED` stays reserved for a run you actually stopped.
+  A `warning` continues the run, so the findings it raised are printed under the phase as
+  `deferred: <finding>` — that page is the only place they survive (ADR-81).
 - `reports/` — full raw report of each phase attempt (`01-SPEC_AUDIT-1.md`).
 - `logs/server.log` — the internal `opencode serve` output.
 

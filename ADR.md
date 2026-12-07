@@ -2809,3 +2809,57 @@ avoids. They are ordered by how central the decision is to the design.
     receipt, which the receipt already records per phase.
   - *Neutral*: the reasoning level is only offered where the catalog reports it, so a model that
     exposes no effort control simply has none — huginn does not guess a provider field name.
+
+## ADR-81: The marker decides, and a block is diagnosed by the thinker
+- **Date**: 2026-12-07
+- **Status**: Accepted (amends ADR-80 points 2 and 3)
+- **Context**:
+  ADR-80 gave the cycle a judge role and, in point 2, made a non-pass audit produce a
+  structured `correctionPlan` through a second model call, skipping the architect
+  diagnosis for a judge-owned gate. Running that for a day exposed three problems that
+  only appear in a real pipeline.
+
+  First, the call asked the **same model** to re-classify the report it had just written:
+  `REVIEW` and `SECURE_CHECK` already run on the judge role, so the "second opinion" was
+  the author grading itself. Its only effect was `mergeAuditVerdict`, which takes the more
+  severe of the two — a call that cannot improve a verdict, only worsen it.
+
+  Second, it was a hang point. A `REVIEW` that returned `warning` paid a full extra turn
+  and the run sat for six silent minutes with `01-REVIEW-5.md` already on disk and no
+  history entry for that attempt. A warning does not block, so the run was waiting on a
+  call that changed nothing.
+
+  Third, the plan was the wrong artifact for the job. A review's findings say *what is
+  wrong*; they never say *what to change and how to prove it*. The thinker reads the
+  reason and writes that plan, and ADR-80 had switched it off for exactly the gates that
+  most need it.
+- **Decision**:
+  1. **The report's marker is the verdict.** `gateDecision` pays the judge turn only when
+     the marker is **missing** (nothing was stated, so failing closed blind is worse than
+     asking) or when the gate belongs to the **executor** — `TEST_MODULE` — where the judge
+     is genuinely a different model reading the author's work and may escalate. On the
+     `judge`-owned gates the call is skipped.
+  2. **A blocked gate is diagnosed by the thinker.** The `judged` skip in ADR-80 point 2 is
+     removed: every blocked gate with a `fixPhase` goes through `runDiagnosis`, and the
+     executor applies that plan. After the retry budget is spent, the run escalates to
+     retry / force-continue / abort as before.
+  3. **A warning continues, and its findings are kept.** A `warning` still never blocks and
+     never triggers a fix — a run that fixed every minor finding would never terminate — but
+     the findings it named are recorded on the history entry and rendered by `PROGRESS.md`
+     as `deferred:`, so the run cannot pass over them invisibly.
+  4. **A throw is not a verdict.** A phase that raises records an error with no verdict, and
+     a repeated identical failure stops the retries instead of spending the whole budget in
+     milliseconds.
+  5. **`DOC_SYNC` writes documents.** The phase cannot be read-only (its job is editing) so it
+     carries a narrower rule: the policy refuses a write outside `*.md`
+     (`phase-writes-documents`), its prompt scopes it to the documents this increment
+     invalidated and forbids building or testing, and it gets a **default** tool budget that a
+     project can raise.
+- **Consequences**:
+  One fewer model turn per non-green audit, and the hang point behind the observed stall is
+  gone. A `warning` costs nothing beyond the audit that produced it, at the price that a
+  warning can no longer be escalated to `blocked` by a second reader on the judge-owned
+  gates — the reviewer states its own verdict and that verdict stands. `TEST_MODULE` keeps
+  its independent read, because there the second reader is a different model.
+  The default tool budget for `DOC_SYNC` is a heuristic, not an invariant: it is ordinary
+  policy with a fallback, and a project that needs more sets `maxToolCallsPerPhase`.

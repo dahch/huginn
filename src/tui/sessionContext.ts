@@ -22,6 +22,116 @@ import type { McpBadge, McpBadgeStatus } from "../engine/agent/mcpStatus.js";
 import { sanitizeTerminalText } from "../util/text.js";
 import { STATUS_GLYPHS } from "./glyphs.js";
 import { headerValue } from "./RavenHeader.js";
+import stringWidth from "string-width";
+
+/**
+ * The live header's model row layout (ADR-73 / ADR-80).
+ *
+ * Row 2 carries the three **roles**. Each role keeps its own model id and, when
+ * the user chose one, its thinking effort as a ` · high` suffix
+ * (`thinker: claude-opus-4-5 · high`). Three rules keep it honest:
+ *
+ *  - **A shared id is painted once.** A judge that follows the executor is the
+ *    same model, so the row says `executor: m · judge` instead of spending its
+ *    columns on one long id twice.
+ *  - **A role with no model of its own disappears**, not blank.
+ *  - **Everything is a budget in display columns.** The row is one line; a role
+ *    that does not fit is dropped, never wrapped and never a third row, so the
+ *    header's height (and every budget derived from it) cannot move (AC-29.3).
+ */
+export interface HeaderRoleInput {
+  role: "thinker" | "executor" | "judge";
+  /** The `provider/model` the role runs on. */
+  model: string;
+  /** The thinking effort the user picked for this role, if any. */
+  effort?: string;
+  /** True when this role runs on the model of a role painted before it. */
+  inherits?: boolean;
+}
+
+/** One painted cell, already clamped to its columns. */
+export interface HeaderRoleCell {
+  role: HeaderRoleInput["role"];
+  label: string;
+  model: string;
+  /** The effort suffix, when one was chosen. */
+  effort?: string;
+  /**
+   * The role that shares this cell's model, when one does ("the judge follows
+   * the executor"). Rendered after the model id and effort.
+   */
+  sharedWith?: HeaderRoleInput["role"];
+  /**
+   * The thinking level of that sharing role, when it has one of its own. A shared
+   * model does not mean a shared decision: the judge runs at the level the user
+   * chose for the judge.
+   */
+  sharedEffort?: string;
+}
+
+/** The narrowest a painted id may get before the role is dropped instead. */
+const MIN_MODEL_COLUMNS = 4;
+
+/**
+ * Lay out the model row.
+ *
+ * `reserve` is the gap the frame spends between cells, passed in so the two
+ * places that compute it cannot disagree. A role is painted only when its label
+ * and at least {@link MIN_MODEL_COLUMNS} of id fit in what is left.
+ */
+export function headerRoleCells(
+  roles: readonly HeaderRoleInput[],
+  rowWidth: number,
+  reserve = 2,
+): HeaderRoleCell[] {
+  const cells: HeaderRoleCell[] = [];
+  let left = Math.max(0, rowWidth);
+  for (const entry of roles) {
+    const value = sanitizeTerminalText(entry.model ?? "").trim();
+    const label = `${entry.role}: `;
+    if (value === "") continue;
+    if (entry.inherits) {
+      // `executor: m · low · judge · medium` — the role name instead of a second
+      // copy of the id, but **its effort still travels**: the judge is a role with
+      // its own thinking level (ADR-80), and dropping it made a judge configured at
+      // `medium` look like it ran at the executor's `low`. Only the model id is
+      // shared, not the decision.
+      //
+      // The marker rides at the END of the previous cell, after its model and its
+      // own effort. It lives in `sharedWith`, not in `label`: folding it into the
+      // label put it BEFORE the id and painted `executor: · judgem`.
+      const previous = cells[cells.length - 1];
+      if (!previous) continue;
+      const effortText = entry.effort === undefined ? "" : headerValue(entry.effort, Infinity);
+      const effort = effortText === "" ? undefined : effortText;
+      const marker = ` · ${entry.role}${effort ? ` · ${effort}` : ""}`;
+      if (left < marker.length) break;
+      previous.sharedWith = entry.role;
+      // A role that shares a model but not a level is two facts, so the cell keeps
+      // both: the executor's level stays, and the judge's is named beside it.
+      if (effort) previous.sharedEffort = effort;
+      left -= marker.length;
+      continue;
+    }
+    if (left < label.length + MIN_MODEL_COLUMNS) break;
+    // `headerValue` with no budget (`Infinity`) sanitizes *and* collapses
+    // whitespace, which `sanitizeTerminalText` alone does not: a newline left in
+    // an effort id would forge a second painted row under a one-row budget.
+    const effortText = entry.effort === undefined ? "" : headerValue(entry.effort, Infinity);
+    const effort = effortText === "" ? undefined : effortText;
+    const suffix = effort ? ` · ${effort}` : "";
+    const budget = Math.max(MIN_MODEL_COLUMNS, left - label.length - stringWidth(suffix));
+    const model = headerValue(value, budget);
+    cells.push({
+      role: entry.role,
+      label,
+      model,
+      ...(effort ? { effort } : {}),
+    });
+    left -= label.length + stringWidth(model) + stringWidth(suffix) + reserve;
+  }
+  return cells;
+}
 
 /** The branch glyph the git summaries are introduced with (one column). */
 export const GIT_MARK = "⎇";

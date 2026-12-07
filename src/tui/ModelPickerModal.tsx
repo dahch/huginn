@@ -57,6 +57,42 @@ const ROLE_LABEL: Record<PickerRole, string> = {
   judge: "Judge (Review & Corrections)",
 };
 
+/**
+ * The thinking-effort levels for one role, read from an explicit snapshot of the
+ * picker's state.
+ *
+ * Deliberately a pure function of its argument rather than a closure over the
+ * component's render variables: `useInput`'s handler is an `useEffectEvent`,
+ * so the identity it captures on the first render is the one that reads
+ * `selectedThinker`/`availableModels` — and on the first render the catalog is
+ * still loading (`[]`). Every `levels.length` read taken through that closure
+ * is therefore 0, which made ↑/↓ and the label a silent no-op while the
+ * *render* path (which reads fresh state) showed the three rows. Passing the
+ * snapshot the caller already keeps in `stateRef.current` makes both paths
+ * read the same values, so the cursor moves on the first keypress.
+ */
+function effortsFor(
+  reasoningRole: number,
+  state: {
+    effortRoles: readonly PickerRole[];
+    availableModels: readonly ModelInfo[];
+    selectedThinker: string;
+    selectedExecutor: string;
+    selectedJudge: string;
+  },
+): string[] {
+  const role = state.effortRoles[reasoningRole];
+  if (!role) return [];
+  const chosen =
+    role === "thinker"
+      ? state.selectedThinker
+      : role === "executor"
+        ? state.selectedExecutor
+        : state.selectedJudge;
+  const entry = state.availableModels.find((model) => model.id === chosen);
+  return entry?.reasoningEfforts ?? [];
+}
+
 const PERSISTENCE_OPTIONS: Array<{
   id: "project" | "global" | "session";
   label: string;
@@ -235,13 +271,12 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedThinker, selectedExecutor, selectedJudge, availableModels]);
 
-  /** The levels for the role currently being configured. */
-  const currentEfforts = (): string[] => {
-    const role = effortRoles[reasoningRole];
-    if (!role) return [];
-    const chosen = role === "thinker" ? selectedThinker : role === "executor" ? selectedExecutor : selectedJudge;
-    return modelInfo(chosen)?.reasoningEfforts ?? [];
-  };
+  /** The levels for the role currently being configured (render side). */
+  const currentEfforts = (): string[] =>
+    effortsFor(
+      reasoningRole,
+      { effortRoles, availableModels, selectedThinker, selectedExecutor, selectedJudge },
+    );
 
   // Ref bridge ensures useInput callbacks always access the freshest state/props
   // even under React 19's useEffectEvent memoization in Ink reconciler.
@@ -338,7 +373,7 @@ export const ModelPickerModal = React.memo(function ModelPickerModal({
     }
 
     if (cur.step === "reasoning") {
-      const levels = currentEfforts();
+      const levels = effortsFor(cur.reasoningRole, cur);
       if (key.upArrow || input === "k") {
         setErrorMsg(null);
         setReasoningIndex((i) => (i > 0 ? i - 1 : levels.length - 1));

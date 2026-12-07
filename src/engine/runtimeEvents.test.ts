@@ -35,16 +35,23 @@ describe("createRuntimeSink", () => {
     expect(stream.join("")).toBe("");
   });
 
-  it("maps tools to the stream and the log", () => {
+  it("sends tool activity to the log, and only a failure to the panel", () => {
+    // One home per fact (ADR-73): the log tail carries every call in order, so
+    // repeating them inside the output panel only buries the phase's own prose and
+    // thinking. A *failure* is the exception — it is the phase's business, and the
+    // reader of the panel needs to see it where the work happened.
     const sink = createRuntimeSink({ streaming: true });
     emit(sink, { type: "tool.start", name: "read", detail: "file.ts" });
     emit(sink, { type: "tool.end", name: "read", ok: true });
-    emit(sink, { type: "tool.end", name: "read", ok: false, detail: "boom" });
 
-    expect(stream.join("")).toContain("⚡ [tool: read] file.ts");
-    expect(stream.join("")).toContain("✓ [tool: read] completed");
+    // Nothing in the panel for a successful call...
+    expect(stream.join("")).not.toContain("tool: read");
+    // ...but both lines are in the log.
+    expect(logs.some((line) => line.includes("⚡ [tool: read] file.ts"))).toBe(true);
+
+    emit(sink, { type: "tool.end", name: "read", ok: false, detail: "boom" });
     expect(stream.join("")).toContain("✗ [tool: read] error: boom");
-    expect(logs.some((line) => line.includes("tool: read"))).toBe(true);
+    expect(logs.some((line) => line.includes("✗ [tool: read] error: boom"))).toBe(true);
   });
 
   it("emits nothing for done", () => {

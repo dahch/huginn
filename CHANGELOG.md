@@ -27,6 +27,52 @@
   back to the profile's policy instead of silently disabling concurrency, and the turn is skipped when
   fewer than two legal choices exist (`--orchestrate` asks anyway). The resume cursor grew `phases[]`, so
   a run killed mid-stage replays the stage instead of half of it.
+- **The native runtime now honours the per-turn contract, and the contract is enforced.** The
+  `native` driver read the session's model only, so `request.model`, `request.timeoutMs` and the
+  per-turn thinking effort were silently dropped: `SECURE_CHECK`/`REVIEW` ran on the *executor's*
+  model (ADR-80 flattened, the author reviewing its own work) while the live header named the judge
+  it never used, and a stalled provider had no wall clock at all because `phaseTimeoutMs` and the
+  live chat budget both stopped at the driver's door. The driver now resolves the turn's model (and
+  effort) through a per-session cache keyed by `reference+effort`, swapping `Agent.model` so the
+  conversation and the tool ledger survive the change, and enforces `timeoutMs` by racing the SDK
+  stream against a deadline — the SDK's own `cancelSignal` is advisory and never interrupts a parked
+  model stream, which is why aborting alone was not enough. `conformance.ts` gained the case that
+  makes this class of bug impossible to reintroduce: a driver that ignores `request.model` or
+  `request.timeoutMs` now fails the shared contract instead of shipping, proven by a negative check
+  that fails the suite when the deadline is removed. `RuntimePromptRequest` states the rule in the
+  type itself, with `agent` and `directory` named as the only documented exceptions.
+- **The same per-turn defect in `opencode`, found by the new conformance case.** `opencode`
+  claims `capabilities.reasoningEffort` and forwarded the model and the timeout, but dropped
+  `request.reasoning` — so `--reasoning judge=high` was decorative there too, on both the v1 body
+  and the v2 wire. It now travels with the turn, and a test asserts on the body the SDK client
+  receives rather than on the intent of the call. The conformance suite grew a third seam
+  (`makeEffortRecordingPort`): a driver that claims the capability and reads the level only at
+  session creation now fails the shared contract, proven by a negative check.
+- **Profiles that can and cannot overlap, stated once (ADR-80 follow-up).** Concurrency is a property
+  of a profile's phase *set*, not its order: `planStages` groups only **adjacent** read-only runs, so
+  N read-only phases form at most one stage however they are sequenced. The map is now explicit and
+  frozen by `test/engine/profiles.test.ts`: `huginn` overlaps `SECURE_CHECK`+`REVIEW`, `quality`
+  overlaps `VALIDATE_STEP`+`SECURE_CHECK`+`REVIEW`, and `sdd` now overlaps `VALIDATE_STEP`+`REVIEW`
+  because it runs the suite before the fidelity audit (the order `quality` already shipped; same
+  phases, same blocking gates, nothing moved across `EXECUTE`). `rdd`, `odd`, `lite` and
+  `strict-tdd` declare a single read-only phase each and **never overlap, by design** — a deliberate
+  decision, not a gap: a second auditor there would cost a model turn every iteration, which is what
+  `odd`/`lite` exist to avoid. The test also proves the stronger claim: no permutation of any
+  profile reaches two concurrent stages without putting a writer between two auditors, so "add
+  parallelism" can never mean "reorder".
+- **The live header states the effort and the judge.** The model row now paints all three roles with
+  their thinking level (`thinker: … · high`) and a new `THEME.judge` token distinguishes the
+  reviewer from the author; a judge that follows the executor collapses to `executor: m · judge`
+  instead of spending the row on the same id twice, and the row still costs exactly one line at every
+  width. The picker's effort also **reaches the engine** now — `updateModels(models, reasoning)`
+  writes `cfg.reasoning`, which is what `CycleEngine` reads when it opens a phase's session —
+  where before the level was saved to config and the running cycle never sent it.
+- **The thinking-effort cursor moved again.** `↓`/`↑` and `Enter` on the effort step were no-ops:
+  `useInput`'s handler is a `useEffectEvent`, so it kept the first render's closure — where the
+  catalog was still loading — and read `levels.length === 0` while the render painted three levels
+  from fresh state. No effort ever reached `onSelect`, so the step was silently decorative on every
+  runtime that reports levels. The lookup is now a pure function of the state snapshot the handler
+  already reads.
 - **A provider wizard for the native runtime.** `/provider` in the console and `huginn config provider`
   walk id, base URL, format, auth, models, discovery and context window; each answer is validated where
   it is typed, and the last step runs `providerConfigProblems` — the validator the runtime applies at
@@ -55,7 +101,8 @@
   intervention handler that asks the decision broker before a write or a command, and fails closed when the
   answer does not come. Verified end to end on a local Ollama model (a whole `lite` iteration, 9 tool calls,
   19,228/1,247 tokens, `bun test` green in VERIFY, deterministic commit) and against the same conformance
-  suite as the other drivers (12/12). **Not the default**: the hosted agents still carry model-specific
+  suite as the other drivers (12/12 at the time; the shared contract has since grown to 15 cases, including
+  the per-turn `model`/`timeoutMs`/effort ones). **Not the default**: the hosted agents still carry model-specific
   prompt and tool tuning this loop does not reproduce, so `native` stays opt-in until it wins the 59-cell
   bank; [RUNTIMES.md](RUNTIMES.md) states that limit next to the capability table.
 - **`.huginn/policy.json`**, the user-facing half of that policy: extra command denylists and a per-phase
@@ -97,6 +144,32 @@
 - **A runtime catalog that discovers local models.** `huginn runtime list --check` and the model picker now
   ask a local OpenAI-compatible server (`ollama`'s `/v1/models`, with a 1.5 s bound) what it actually serves,
   so the native runtime lists the models that exist instead of a hardcoded guess.
+
+### Changed
+
+- **The report's marker decides, and a block is diagnosed by the thinker (ADR-81).** The gate no longer
+  pays a second model call to re-classify a verdict the report already stated: on `REVIEW` and
+  `SECURE_CHECK` that call asked the judge model to grade its own report, and it was where a run sat
+  six silent minutes with its report already on disk. It survives only where it adds information — a
+  **missing** marker (fail closed), or a non-green marker on an **executor**-owned gate
+  (`TEST_MODULE`), where the judge is a different model and may escalate the verdict. The architect
+  diagnosis is no longer skipped for a judge-owned gate: a blocked gate is diagnosed by the thinker,
+  whose plan the executor applies, and the retry budget still ends in retry / force-continue / abort.
+- **A `warning` continues the run and keeps its findings.** A warning never blocks and never triggers
+  a fix — a run that fixed every minor finding would not terminate — but the findings it named used to
+  die in the report prose. They are recorded on the history entry and rendered by `PROGRESS.md` as
+  `deferred: <finding>`, so a later phase or session can act on them.
+- **`DOC_SYNC` writes documents and nothing else.** It cannot be a read-only phase (its job is
+  editing), so it carries a narrower rule: the policy refuses a write outside `*.md`
+  (`phase-writes-documents`), the prompt scopes it to the documents this increment invalidated and
+  forbids building or testing, and a **default** budget of 80 tool calls keeps it from exploring
+  without end — `maxToolCallsPerPhase` raises it, and exhausting it is reported instead of silently
+  truncated.
+- **The role prompts say the task, not the lecture.** `SECURE_CHECK` carried 7 185 characters of role
+  text per turn, over half of it a Java/Spring playbook for a repository that is C++/CMake; the
+  security, review and doc roles are rewritten around what to look for in *this* change plus the
+  output contract — 9 152 characters (about 2 288 tokens) less per turn, with a budget test holding
+  them there.
 
 ### Documentation
 

@@ -105,6 +105,30 @@ describe("orchestrator planning", () => {
     expect(prompt).toContain("the flag exists");
   });
 
+  it("has nothing to orchestrate in the four profiles that declare no overlap", () => {
+    // The documented decision (README/DESIGN/AGENTS): `rdd`, `odd`, `lite` and
+    // `strict-tdd` each declare one read-only phase, so they offer zero
+    // concurrent stages and `CycleEngine.orchestrate` never spends a thinker
+    // turn on them. This is the assertion that keeps that "by design" honest.
+    for (const name of ["rdd", "odd", "lite", "strict-tdd"] as const) {
+      const stages = stagesFor(
+        phasesForProfile(name).map((phase) => ({ phase, readOnly: READ_ONLY.has(phase) })),
+      );
+      expect(stages.filter((stage) => stage.concurrent), name).toEqual([]);
+    }
+  });
+
+  it("offers sdd's new pair as the one declared overlap", () => {
+    const stages = stagesFor(
+      phasesForProfile("sdd").map((phase) => ({ phase, readOnly: READ_ONLY.has(phase) })),
+    );
+    const concurrent = stages.filter((stage) => stage.concurrent);
+    expect(concurrent).toHaveLength(1);
+    expect(concurrent[0]!.phases).toEqual(["VALIDATE_STEP", "REVIEW"]);
+    // Still a single legal answer, so the thinker is not asked unless forced.
+    expect(staticPlan(stages).parallelStages).toHaveLength(1);
+  });
+
   it("has nothing to orchestrate in a profile with no concurrent run", () => {
     const stages = stagesFor(
       phasesForProfile("lite").map((phase) => ({ phase, readOnly: READ_ONLY.has(phase) })),

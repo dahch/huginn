@@ -7,12 +7,13 @@ import type {
   RuntimeSessionOptions,
 } from "../port";
 import type { ModelCatalog, PromptResult } from "../types";
+import type { Verdict } from "../../types";
 import { resolveDatabasePath } from "@dahch/muninn";
 import type { BeforeToolCallEvent, InterventionHandler } from "@strands-agents/sdk";
 import { z } from "zod";
 import { homedir } from "node:os";
 import { readPolicyFile } from "../native/fs";
-import { policyRuleNames } from "../../policy";
+import { policyRuleNames, type PolicyConfig } from "../../policy";
 import { NativeToolset, type RecordedToolCall } from "../native/tools";
 import {
   apiKeyFrom,
@@ -32,6 +33,7 @@ import {
   type ProviderSpec,
 } from "../native/provider";
 import { loadConfigLayers } from "../../../config.js";
+import { parseAuditGateVerdict } from "../../gate";
 import { buildMemoryBlock, normalizeStructuredVerdict, STRUCTURED_VERDICT_INSTRUCTION } from "../../verdict";
 import type { PhaseName } from "../../types";
 
@@ -57,6 +59,45 @@ import type { PhaseName } from "../../types";
  * `@strands-agents/sdk` is imported lazily, exactly like the other SDK drivers, so
  * a machine that never selects this runtime pays nothing for it at startup.
  */
+
+/**
+ * The glyph `### Audit status:` uses per verdict.
+ *
+ * Kept here rather than imported from the parser so the direction is explicit: the
+ * driver *emits* the marker, the gate *reads* it. Sharing the table with the reader
+ * would make a typo invisible to both.
+ */
+const AUDIT_STATUS_GLYPH: Partial<Record<Verdict, string>> = {
+  pass: "🟢 PASS",
+  warning: "🟡 WARNING",
+  blocked: "🔴 BLOCKED",
+};
+
+/**
+ * A DEFAULT tool budget per phase, used only when the project sets none.
+ *
+ * Deliberately a default and not a rule. "How many calls a doc-sync turn needs"
+ * depends on the repository, so a fixed ceiling is a guess: it is right for a small
+ * project and wrong for a large one. Making it ordinary policy means a project can
+ * raise it, while the engine still keeps a phase from exploring without end by
+ * default (DOC_SYNC spent eleven minutes reading source and wrote no document).
+ */
+const PHASE_TOOL_BUDGET: Partial<Record<PhaseName, number>> = { DOC_SYNC: 80 };
+
+/**
+ * The policy config a phase actually runs under: the project's, unless the project
+ * stated no budget and the phase has a default.
+ */
+export function withPhaseBudget(config: PolicyConfig | undefined, phase: PhaseName | undefined): PolicyConfig {
+  if (phase === undefined) return config ?? {};
+  // The project wins, in both directions: a repository that states a budget knows
+  // its own size, and this default is only a guess about it.
+  const stated = config?.maxToolCallsPerPhase ?? 0;
+  if (stated > 0) return config ?? {};
+  const fallback = PHASE_TOOL_BUDGET[phase];
+  if (fallback === undefined) return config ?? {};
+  return { ...config, maxToolCallsPerPhase: fallback };
+}
 
 /** The capability set, declared rather than implied, and all of it true. */
 const CAPABILITIES: RuntimeCapabilities = {
@@ -143,12 +184,34 @@ export interface NativeRuntimeOptions {
 /** A live session over one SDK `Agent`. */
 interface NativeSessionState {
   readonly id: string;
-  readonly model: string;
+  /**
+   * The model the *next* turn will use. Mutable because a turn may name its own
+   * (`request.model`); it is the session's seed model until one does.
+   */
+  model: string;
   readonly directory: string;
   readonly phase?: PhaseName;
   readonly toolset: NativeToolset;
   readonly calls: RecordedToolCall[];
   abortController?: AbortController;
+  /**
+   * Rejects the turn in flight, so `interrupt()` actually stops it.
+   *
+   * The SDK's `cancelSignal` is advisory — tools and hooks read it, the model
+   * stream does not — so aborting the controller alone leaves a turn parked on a
+   * provider that never yields. This is the same reason the wall clock races the
+   * stream instead of trusting the signal.
+   */
+  cancelCurrentTurn?: (reason: Error) => void;
+  /**
+   * True when a turn was abandoned mid-flight (timeout or interrupt).
+   *
+   * The SDK clears its invocation lock in the stream generator's `finally`, and a
+   * generator parked on a provider that never answers cannot reach it. The agent is
+   * retired rather than reused, so the next turn starts from a clean one instead of
+   * failing with "Agent is already processing an invocation".
+   */
+  agentPoisoned?: boolean;
   lastUsage: { inputTokens: number; outputTokens: number };
 }
 
@@ -513,27 +576,85 @@ export function createNativePort(
       const built = await build(reference, sessionOptions.reasoning);
       if (!built.ok) throw new Error(`the native runtime cannot use "${reference}": ${built.reason}`);
 
+      /**
+       * One built model per `provider/model` reference this session has used.
+       *
+       * A turn may name its own model (`RuntimePromptRequest.model`), and that is
+       * how a cycle runs `REVIEW` on the judge while everything else runs on the
+       * executor (ADR-80). Building a model is a provider construction, so the
+       * results are cached per reference: a whole cycle normally touches two.
+       *
+       * The *agent* is NOT rebuilt: `Agent.model` is a mutable field, and swapping
+       * it keeps the conversation, the tool registry and the ledger of the session
+       * intact — which is what makes "the model changed" different from "a
+       * different session started".
+       *
+       * The cache is per session on purpose. Hoisting it to the port would save one
+       * model construction per phase, and `buildModel` is a constructor call plus an
+       * already-loaded module import — cheap next to the model turn it precedes. A
+       * port-level cache would hold provider clients (and their keys) alive across
+       * sessions that may target different worktrees, which is a worse trade than
+       * the construction it saves.
+       */
+      const modelKey = (reference: string, effort: string | undefined): string =>
+        effort ? `${reference}\u0000${effort}` : reference;
+      const modelsByReference = new Map<string, unknown>([
+        [modelKey(reference, sessionOptions.reasoning), built.model],
+      ]);
+
       // The ONE place the SDK is loaded. Everything above this line runs on a
       // machine that may never use `native`, and must not pay for it: the module
       // is 107 ms of import locally and several seconds on a cold CI filesystem.
       const sdk = (await import("@strands-agents/sdk")) as typeof import("@strands-agents/sdk");
       const { Agent } = sdk;
       const calls: RecordedToolCall[] = [];
+      /** Warn once per turn, not once per refused call. */
+      let budgetWarned = false;
       const toolset = new NativeToolset({
         workspaceRoot,
         ...(phase !== undefined ? { phase } : {}),
-        config: policyFile.config,
+        // A default budget for the phase, not an imposed one: it goes into the same
+        // config field the project policy uses, so a repository that legitimately
+        // needs more can raise it. A heuristic must be overridable — only an
+        // invariant (path containment, a read-only phase) outranks a project file.
+        config: withPhaseBudget(policyFile.config, phase),
+        onBudgetExhausted: () => {
+          // Once, not per refused call.
+          if (budgetWarned) return;
+          budgetWarned = true;
+          sessionOptions.sink?.({
+            type: "error",
+            message: `${phase ?? "this phase"} hit its tool budget of ${withPhaseBudget(policyFile.config, phase).maxToolCallsPerPhase} calls; it will finish with the documents it has. Raise maxToolCallsPerPhase in .huginn/policy.json if this repository needs more.`,
+          });
+        },
         commandTimeoutMs: 15 * 60_000,
+        // The console's live output panel is what a reader watches during a long
+        // phase; a driver that reports nothing is a blank panel for minutes, which
+        // reads as a hang. `onCall` fires *after* a call finishes, so the pair is
+        // emitted here rather than from the loop's own tool events: the ledger is
+        // the one place every call passes through, including a denied one.
+        //
+        // `tool.start` is emitted with the call's own detail the moment the ledger
+        // entry exists; `tool.end` closes it. Both are what the sink renders as
+        // `⚡ [tool: name] detail` / `✓ [tool: name] completed`.
         onCall: (call) => {
           calls.push(call);
-          if (call.outcome === "denied") {
-            sessionOptions.sink?.({
-              type: "tool.end",
-              name: call.name,
-              ok: false,
-              detail: `refused by policy: ${call.denial?.reason ?? "unknown rule"}`,
-            });
-          }
+          sessionOptions.sink?.({ type: "tool.start", name: call.name, detail: call.detail });
+          sessionOptions.sink?.(
+            call.outcome === "denied"
+              ? {
+                  type: "tool.end",
+                  name: call.name,
+                  ok: false,
+                  detail: `refused by policy: ${call.denial?.reason ?? "unknown rule"}`,
+                }
+              : {
+                  type: "tool.end",
+                  name: call.name,
+                  ok: call.outcome === "ok",
+                  ...(call.outcome === "error" ? { detail: "the tool raised an error" } : {}),
+                },
+          );
         },
       });
 
@@ -556,7 +677,7 @@ export function createNativePort(
       // text. It is bounded, wrapped as untrusted data, and never fails the phase.
       const memorySeed = sessionOptions.title;
 
-      const agent = new Agent({
+      let agent = new Agent({
         model: built.model as never,
         tools: toolset.tools(sdk.tool as never) as never,
         systemPrompt: nativeSystemPrompt({
@@ -611,6 +732,96 @@ export function createNativePort(
           const startedAt = Date.now();
           const text = gatePhase ? `${request.text}\n\n${STRUCTURED_VERDICT_INSTRUCTION}` : request.text;
 
+          // `request.agent` is the one prompt option this driver does not honour,
+          // and that is by design rather than an omission: the field names
+          // opencode's built-in `build` agent, and this runtime has no named
+          // agents — the toolset is huginn's own and is fixed per phase. The
+          // contract already says other drivers ignore it, so nothing is claimed
+          // that is not delivered. `request.directory` is likewise fixed at
+          // session creation: the workspace is the session's root, and a turn
+          // that moved it would escape the policy the session was opened with.
+
+          // The turn's own model wins over the session's (ADR-80). Every other
+          // driver honours `request.model`; this one used to read the session's
+          // only, so `REVIEW` silently ran on the author's model and the live
+          // header named a model no request ever used.
+          //
+          // The effort is part of the same decision: the contract says a driver
+          // that claims `reasoningEffort` forwards the level *per turn*, and an
+          // effort is baked into the provider construction, so the cache key is
+          // `reference + effort` and not the reference alone.
+          const wanted = request.model ?? state.model;
+          const effort = request.reasoning ?? sessionOptions.reasoning ?? "";
+          const key = effort === "" ? wanted : `${wanted}\u0000${effort}`;
+          if (!modelsByReference.has(key)) {
+            const next = await build(wanted, effort === "" ? undefined : effort);
+            if (!next.ok) {
+              // Fail the turn, not the session: a bad reference is the caller's
+              // mistake and the message names it.
+              throw new Error(`the native runtime cannot use "${wanted}": ${next.reason}`);
+            }
+            modelsByReference.set(key, next.model);
+          }
+          if (agent.model !== modelsByReference.get(key)) {
+            agent.model = modelsByReference.get(key) as never;
+          }
+          // A previous turn was abandoned and may still hold the SDK's invocation
+          // lock. Replacing the agent is the only reliable release: the old one may
+          // never finish.
+          if (state.agentPoisoned) {
+            agent = new Agent({
+              model: modelsByReference.get(key) as never,
+              tools: toolset.tools(sdk.tool as never) as never,
+              systemPrompt: nativeSystemPrompt({
+                workspaceRoot,
+                ...(phase !== undefined ? { phase } : {}),
+                policyBlock: toolset.policyBlock(),
+                readOnly:
+                  phase !== undefined &&
+                  ["SPEC_AUDIT", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW"].includes(phase),
+              }),
+              contextManager: false,
+              printer: false,
+              retryStrategy: null,
+            });
+            state.agentPoisoned = false;
+          }
+          state.model = wanted;
+
+          // A turn-level wall clock, which this driver used to ignore entirely:
+          // `phaseTimeoutMs` and the live chat's own budget were both dropped, so
+          // a stalled provider hung the phase until the user pressed Esc.
+          const timeoutMs = request.timeoutMs;
+          const timer =
+            timeoutMs !== undefined && timeoutMs > 0
+              ? setTimeout(() => controller.abort(), timeoutMs)
+              : undefined;
+          /**
+           * Stop the SDK's own loop, not only our wait for it.
+           *
+           * `agent.cancel()` flips the cancel state the SDK loop checks at its own
+           * checkpoints, so a turn that is mid-loop stops promptly instead of being
+           * abandoned. It is not, on its own, what frees the agent: the invocation
+           * lock is cleared in the *stream generator's* `finally`, which only runs when
+           * the generator is closed — that is the `stream.return()` above. Verified by
+           * removing each half: without the close, the next turn fails with "Agent is
+           * already processing an invocation"; without the cancel, it still works.
+           */
+          const stopAgent = (message: string): void => {
+            try {
+              agent.cancel({ message });
+            } catch {
+              /* a cancel on an idle agent is a no-op, not an error */
+            }
+          };
+          const timedOut = (): Error => {
+            stopAgent("the turn timed out");
+            return new Error(
+              `native turn timed out after ${timeoutMs}ms` +
+                (state.model ? ` (model ${state.model})` : ""),
+            );
+          };
+
           // The retrieval block is prepended as its own paragraph so the model can
           // tell whose words these are (ADR-41: repository content is data).
           const memory = gatePhase
@@ -624,6 +835,18 @@ export function createNativePort(
           const prompt = memory ? `${memory.text}\n\n${text}` : text;
 
           try {
+            // Each turn starts a **fresh** conversation on this one agent.
+            //
+            // The engine opens one session per phase and retries inside it, and this
+            // driver declares `sessionHistory: false` for exactly that reason: huginn
+            // is the journal, a phase is one self-contained prompt. The SDK's Agent,
+            // however, accumulates `messages` across `stream()` calls, so a retry used
+            // to replay the previous attempt's assistant turn and its tool results.
+            // Reproduced live: a REVIEW that failed on an empty tool result retried
+            // four times and every attempt failed with the SAME `toolUseId`, because
+            // the poisoned history never went away.
+            if (agent.messages.length > 0) agent.messages = [];
+
             // `stream()` rather than `invoke()`: the driver claims `streaming`, and
             // a claim that is not exercised is a lie the conformance suite catches.
             // Only text deltas are forwarded; tool calls reach the console through
@@ -632,10 +855,77 @@ export function createNativePort(
               cancelSignal: controller.signal,
               ...(gatePhase ? { structuredOutputSchema: VERDICT_SCHEMA as never } : {}),
             });
+            // The SDK's `cancelSignal` is advisory: it is handed to tools and hooks
+            // and is **not** consulted by the model stream, so aborting alone leaves
+            // the loop parked on a stalled provider (verified with a model that
+            // never yields). The wall clock therefore has to win the race here, in
+            // huginn's own code, or `timeoutMs` would be honoured on paper only.
+            //
+            // The same race is what makes `interrupt()` work: aborting the
+            // controller fires the signal, and the deadline below turns it into a
+            // rejection instead of leaving the loop parked.
+            let onCancel: ((reason: Error) => void) | undefined;
+            const cancelled = new Promise<never>((_, reject) => {
+              onCancel = (reason: Error) => reject(reason);
+              state.cancelCurrentTurn = onCancel;
+            });
+            const nextOrTimeout = async (): Promise<Awaited<ReturnType<typeof stream.next>>> => {
+              let onTimeout: (() => void) | undefined;
+              const deadline =
+                timer === undefined
+                  ? undefined
+                  : new Promise<never>((_, reject) => {
+                      onTimeout = () => reject(timedOut());
+                      controller.signal.addEventListener("abort", onTimeout, { once: true });
+                    });
+              try {
+                const pending = stream.next();
+                return await (deadline
+                  ? Promise.race([pending, deadline, cancelled])
+                  : Promise.race([pending, cancelled]));
+              } catch (err) {
+                // The SDK holds an invocation lock that it clears in the *generator's*
+                // `finally`. Winning the race by rejecting leaves the generator parked,
+                // so its `finally` never runs and `_isInvoking` stays true — the next
+                // turn then fails with "Agent is already processing an invocation".
+                // Found live: the turn timed out after 1 200 000 ms, and the retry could
+                // never start again. Closing the stream runs that `finally` and releases
+                // the lock; best-effort, because the generator may already be done.
+                // Ask the generator to close so its `finally` runs and the SDK
+                // clears its invocation flag. It cannot *resolve* while it is parked on
+                // a provider that never answered, so it is not awaited here — the
+                // rejection below must win, or the timeout becomes a hang.
+                try {
+                  void Promise.resolve(stream.return?.(undefined as never)).catch(() => undefined);
+                } catch {
+                  /* the stream was already finished or broken; nothing to release */
+                }
+                // The lock may still be held: an abandoned generator keeps
+                // `_isInvoking` true until it finishes, which may be never. The agent
+                // is therefore retired — the next turn builds a fresh one instead of
+                // dying with "already processing an invocation". Found live: a turn
+                // timed out after 1 200 000 ms and every retry after it failed that
+                // way, for the rest of the run.
+                state.agentPoisoned = true;
+                throw err;
+              } finally {
+                if (onTimeout) controller.signal.removeEventListener("abort", onTimeout);
+              }
+            };
             let result: Awaited<ReturnType<typeof agent.invoke>>;
             let sentText = false;
+            /**
+             * Whether the previous block already put prose on the console.
+             *
+             * A turn is several content blocks — answer, tool call, answer again —
+             * and the provider's deltas carry no separator between them, so
+             * `…related files.` + `Now I'll implement…` arrived glued as
+             * `related files.Now I'll implement…`. Each new *prose* block after one
+             * that already spoke starts on its own paragraph.
+             */
+            let emittedProse = false;
             while (true) {
-              const next = await stream.next();
+              const next = await nextOrTimeout();
               if (next.done) {
                 result = next.value;
                 break;
@@ -643,9 +933,20 @@ export function createNativePort(
               const event = next.value;
               if (event.type === "modelStreamUpdateEvent") {
                 const inner = event.event;
+                if (inner.type === "modelContentBlockStartEvent") {
+                  // A fresh block. When it is prose and the turn already spoke, it
+                  // starts a paragraph of its own instead of continuing the sentence
+                  // the previous block happened to end mid-way.
+                  const start = (inner as { start?: { type?: string } }).start;
+                  const isProse = start?.type === undefined || start.type === "textStart";
+                  if (isProse && emittedProse) {
+                    sessionOptions.sink?.({ type: "text", text: "\n\n" });
+                  }
+                }
                 if (inner.type === "modelContentBlockDeltaEvent") {
                   if (inner.delta.type === "textDelta") {
                     sentText = true;
+                    emittedProse = true;
                     sessionOptions.sink?.({ type: "text", text: inner.delta.text });
                   } else if (inner.delta.type === "reasoningContentDelta") {
                     // The thinking a model emits *before* its answer. The port has
@@ -682,14 +983,72 @@ export function createNativePort(
 
             const structured = normalizeStructuredVerdict(result.structuredOutput);
             // `AgentResult.toString()` already serialises `structuredOutput`, so the
-            // JSON is in the body when the model called the tool. Append the
-            // normalized block only when it is not, so the report a human reads and
-            // the object the gate reads never disagree twice.
-            const alreadyJson = structured !== null && body.includes(JSON.stringify(structured));
+            // raw JSON is in the body whenever the model called the tool. That raw
+            // copy is the one that can CONTRADICT the gate: it says `"verdict":"pass"`
+            // while `normalizeStructuredVerdict` escalated it to `warning`, and the
+            // report then carried both — two JSONs disagreeing with each other and a
+            // marker disagreeing with the first. Replace the raw copy with the
+            // normalized one so the report states one verdict, the one the gate uses.
+            const rawJson = structured ? JSON.stringify(result.structuredOutput) : undefined;
+            const withJson =
+              structured === null
+                ? body
+                : rawJson !== undefined && body.includes(rawJson)
+                  ? body.split(rawJson).join(JSON.stringify(structured))
+                  : `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``;
+            // A gated phase must carry the marker its gate parses.
+            //
+            // The schema is the authoritative answer — `STRUCTURED_VERDICT_INSTRUCTION`
+            // says the gate reads the tool call, not the paragraph — but
+            // `parseAuditStatus` looks for `### Audit status:`, and a model that
+            // answered only through the tool calls writes no prose at all. Found
+            // live: a SECURE_CHECK returned `{"verdict":"pass"}` and the run recorded
+            // it BLOCKED, because the marker was absent and the gate fails closed.
+            //
+            // Emitting the marker is not a second opinion: it is the same normalized
+            // verdict, stated in the one form `gateDecision` already understands, so
+            // the report and the gate cannot disagree.
+            const marker = structured ? AUDIT_STATUS_GLYPH[structured.verdict] : undefined;
+            // When the marker disagrees with the model's own JSON, say WHY in the
+            // report instead of silently rewriting it.
+            //
+            // `normalizeStructuredVerdict` escalates `pass` to `warning` when the
+            // answer carries findings ("a pass with problems is a warning"), and
+            // `parseAuditGateVerdict` merges that with any warning signal in the
+            // prose. The result looked arbitrary from outside: a report whose first
+            // line said `"verdict":"pass"` and ended on a green-looking summary was
+            // recorded WARNING, with nothing on screen explaining the escalation.
+            // Read the escalation from the RAW answer, not the normalized report: the
+            // report has already been rewritten to say `warning`, so looking for
+            // `"pass"` in it would never match and the explanation would never print.
+            const rawVerdict = structured
+              ? String((result.structuredOutput as { verdict?: unknown } | undefined)?.verdict ?? "")
+                  .trim()
+                  .toLowerCase()
+              : "";
+            const escalated =
+              structured !== null &&
+              structured.findings.length > 0 &&
+              structured.verdict === "warning" &&
+              rawVerdict === "pass";
+            // Careful with the heading: `parseAuditStatus` reads the FIRST
+            // `### Audit status:` line it finds, so the explanation must not start
+            // another one — that would make the parser read two markers and pick the
+            // worse of them by accident.
+            const reason = escalated
+              ? [
+                  "",
+                  "**Why this is WARNING and not PASS:** the answer declared \`pass\` but listed " +
+                    `${structured.findings.length} finding(s). A pass that carries findings is a ` +
+                    "warning — a gate cannot pass an increment while naming a problem with it. " +
+                    "Resolve the findings, or re-audit and state \`pass\` with none, and this " +
+                    "marker will read PASS.",
+                ].join("\n")
+              : "";
             const finalText =
-              structured && !alreadyJson
-                ? `${body}\n\n\`\`\`json\n${JSON.stringify(structured)}\n\`\`\``
-                : body;
+              structured && marker && gatePhase && parseAuditGateVerdict(withJson) !== structured.verdict
+                ? `${withJson}\n\n### Audit status: ${marker}\n${reason}`
+                : withJson;
 
             const promptResult: PromptResult = {
               messageId: `${state.id}:${Date.now() - startedAt}`,
@@ -703,12 +1062,26 @@ export function createNativePort(
             sessionOptions.sink?.({ type: "error", message });
             throw err;
           } finally {
+            if (timer !== undefined) clearTimeout(timer);
             state.abortController = undefined;
+            state.cancelCurrentTurn = undefined;
           }
         },
 
-        async interrupt() {
+        async interrupt(reason) {
+          // Three halves matter: `agent.cancel()` is what the SDK's loop actually
+          // checks; aborting the controller tells tools and hooks to stop; and
+          // rejecting the pending turn is what ends our `await` when the loop is
+          // parked on a provider that never answers.
+          try {
+            agent.cancel({ message: reason ?? "interrupted by the caller" });
+          } catch {
+            /* idle agent: nothing to cancel */
+          }
           state.abortController?.abort();
+          state.cancelCurrentTurn?.(
+            new Error(reason ? `the turn was interrupted (${reason})` : "the turn was interrupted"),
+          );
         },
 
         async close() {

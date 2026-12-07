@@ -60,6 +60,27 @@ describe("native toolset: the work", () => {
     expect(readFileSync(join(workspace, "src", "discount.ts"), "utf8")).toBe("export const x = 1;\n");
   });
 
+
+  it("reports an exhausted budget once, so a bounded phase is not silent", async () => {
+    // DOC_SYNC does not block, so a truncated doc sync would reach COMMIT_ALL
+    // looking clean. The refusal reaches the model, and the engine is told once —
+    // not once per refused call.
+    let announcements = 0;
+    const tools = makeToolset({
+      phase: "DOC_SYNC",
+      config: { maxToolCallsPerPhase: 2 },
+      onBudgetExhausted: () => {
+        announcements += 1;
+      },
+    }).tools(sdkTool);
+
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    expect(announcements).toBe(0);
+    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("budget");
+    await call(tools, "read_file", { path: "src/cart.ts" });
+    expect(announcements).toBe(2);
+  });
   it("edits a file through the tool", async () => {
     const tools = makeToolset().tools(sdkTool);
     await call(tools, "write_file", { path: "src/e.ts", content: "const a = 1;\n" });

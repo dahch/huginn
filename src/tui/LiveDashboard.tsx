@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import type { CycleEngine } from "../engine/cycle";
 import {
@@ -99,6 +99,7 @@ import { InfoPanel, sidePanelPlan, type PanelData } from "./InfoPanel.js";
 import { footerHints } from "./footer.js";
 import { LiveHero } from "./LiveHero.js";
 import {
+  headerRoleCells,
   mcpBadgeText,
   stageTip,
   type ContextStat,
@@ -700,6 +701,15 @@ function RefineView({
   const [currentExecutor, setCurrentExecutor] = useState(cfg.executor);
   // The judge follows the executor until the user picks one of its own (ADR-80).
   const [currentJudge, setCurrentJudge] = useState(cfg.judge ?? cfg.executor);
+  /**
+   * The thinking effort each role runs on (ADR-80). Seeded from the run's own
+   * config and replaced by the picker's answer, so the header states what the
+   * next cycle will actually send instead of only what was in the file at
+   * start-up. A role absent here sends no effort — the model's own default.
+   */
+  const [currentEffort, setCurrentEffort] = useState<
+    Partial<Record<"thinker" | "executor" | "judge", string>>
+  >(() => ({ ...(cfg.reasoning ?? {}) }));
   const [focus, setFocus] = useState<FocusTarget>("composer");
   /** Remembered conversation/stream share (Ctrl+↑/↓); `0.58` is the old fixed split. */
   const [splitRatio, setSplitRatio] = useState(DEFAULT_SPLIT_RATIO);
@@ -1670,11 +1680,16 @@ function RefineView({
       }
 
       try {
-        live.updateModels({
-          thinker: result.thinker,
-          executor: result.executor,
-          ...(result.judge ? { judge: result.judge } : {}),
-        });
+        live.updateModels(
+          {
+            thinker: result.thinker,
+            executor: result.executor,
+            ...(result.judge ? { judge: result.judge } : {}),
+          },
+          // The effort the picker collected travels with the models: without it
+          // the header would advertise a level the next cycle never sends.
+          result.reasoning,
+        );
       } catch (err) {
         emitSystem(failureFeedback("Failed to update models", NEXT_STEP.modelSelection, err));
         throw new Error(failureHeadline("Failed to update models", NEXT_STEP.modelSelection));
@@ -1683,6 +1698,9 @@ function RefineView({
       setCurrentThinker(result.thinker);
       setCurrentExecutor(result.executor);
       setCurrentJudge(result.judge || result.executor);
+      // An effort the picker did not name keeps whatever the run already had:
+      // "not chosen" means the model's own default, never "forget the level".
+      setCurrentEffort((prev) => ({ ...prev, ...(result.reasoning ?? {}) }));
       const scopeMsg =
         result.saveScope === "project"
           ? "saved to project config (.huginn/config.json)"
@@ -2372,6 +2390,8 @@ function RefineView({
         blink={blink}
         thinker={currentThinker}
         executor={currentExecutor}
+        judge={currentJudge}
+        effort={currentEffort}
       />
 
       {showModelPicker ? (
@@ -2540,6 +2560,8 @@ function LiveHeader({
   blink,
   thinker,
   executor,
+  judge,
+  effort,
 }: {
   plan: RavenHeaderPlan;
   stage: LiveStage;
@@ -2551,12 +2573,16 @@ function LiveHeader({
   blink: boolean;
   thinker: string;
   executor: string;
+  /** The judge role (ADR-80); equal to the executor while it follows it. */
+  judge: string;
+  /** The chosen thinking effort per role, when the user picked one. */
+  effort: Partial<Record<"thinker" | "executor" | "judge", string>>;
 }) {
   const s = STAGE_LABEL[stage];
   // Identity and ephemeral state only (ADR-73): row 1 is the live stage badge
-  // and the project the session runs on; row 2 is the two active models. The
-  // environment (agent, MCP, git, sandbox, Muninn, context size) has one home in
-  // the side panel, so the header stops repeating it. Every dynamic value is
+  // and the project the session runs on; row 2 is the roles the cycle runs on.
+  // The environment (agent, MCP, git, sandbox, Muninn, context size) has one home
+  // in the side panel, so the header stops repeating it. Every dynamic value is
   // sanitized and clamped to the columns actually left over, and detail that no
   // longer fits is dropped rather than wrapped, so each row costs exactly the
   // one line the budget reserved (AC-29.3).
@@ -2572,13 +2598,25 @@ function LiveHeader({
   const projectBudget = Math.max(0, rowWidth - stageBadge.length - gap - sep.length);
   const projectValue = headerValue(cfg.projectPath, projectBudget);
 
-  // Row 2 (REQ-12): the models, and nothing else.
-  const modelRoom = rowWidth - gap - "thinker: ".length - "executor: ".length - 2;
-  const bothModels = modelRoom >= 16;
-  const thinkerBudget = Math.max(4, bothModels ? Math.ceil(modelRoom / 2) : rowWidth - "thinker: ".length - gap);
-  const safeThinker = headerValue(thinker, thinkerBudget);
-  const executorBudget = modelRoom - safeThinker.length;
-  const safeExecutor = bothModels && executorBudget >= 4 ? headerValue(executor, executorBudget) : "";
+  // Row 2 (REQ-12 / ADR-80): the three roles and the effort they were given, in
+  // one fixed-column budget. `headerRoleCells` owns the arithmetic (and the
+  // "the judge follows the executor" collapse); this component only paints it.
+  const roleCells = headerRoleCells(
+    [
+      { role: "thinker", model: thinker, ...(effort.thinker ? { effort: effort.thinker } : {}) },
+      { role: "executor", model: executor, ...(effort.executor ? { effort: effort.executor } : {}) },
+      {
+        role: "judge",
+        model: judge,
+        ...(effort.judge ? { effort: effort.judge } : {}),
+        // ADR-80: the judge *is* the executor unless the user picked another
+        // model. Painting that shared id twice would claim the opposite.
+        ...(judge !== "" && judge === executor ? { inherits: true } : {}),
+      },
+    ],
+    rowWidth,
+    gap,
+  );
 
   return (
     <RavenHeader
@@ -2599,24 +2637,17 @@ function LiveHeader({
             ) : null}
           </>,
         ],
-        [
-          <>
-            <Text color={THEME.muted}>thinker: </Text>
-            <Text color={THEME.thinker} wrap="truncate">
-              {safeThinker}
+        roleCells.map((cell) => (
+          <React.Fragment key={cell.role}>
+            <Text color={THEME.muted}>{cell.label}</Text>
+            <Text color={THEME[cell.role]} wrap="truncate">
+              {cell.model}
+              {cell.effort ? ` · ${cell.effort}` : null}
+              {cell.sharedWith ? ` · ${cell.sharedWith}` : null}
+              {cell.sharedEffort ? ` · ${cell.sharedEffort}` : null}
             </Text>
-          </>,
-          ...(safeExecutor
-            ? [
-                <>
-                  <Text color={THEME.muted}>executor: </Text>
-                  <Text color={THEME.executor} wrap="truncate">
-                    {safeExecutor}
-                  </Text>
-                </>,
-              ]
-            : []),
-        ],
+          </React.Fragment>
+        )),
       ]}
     />
   );

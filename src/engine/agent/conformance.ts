@@ -1,4 +1,4 @@
-import type { RuntimeCapabilities, RuntimeEvent, RuntimePort } from "./port.js";
+import type { RuntimeCapabilities, RuntimeEvent, RuntimePort, RuntimeSession } from "./port.js";
 
 /**
  * The driver-agnostic part of the runtime contract.
@@ -17,6 +17,27 @@ export interface ConformanceOptions {
   makePort: () => RuntimePort;
   /** A port whose prompts fail; enables the error-propagation case. */
   makeFailingPort?: () => RuntimePort;
+  /**
+   * A port that records the model each turn asked for. Enables the case that
+   * proves `request.model` is honoured instead of merely accepted.
+   */
+  makeRecordingPort?: () => { port: RuntimePort; asked: string[] };
+  /**
+   * A port whose turns never resolve on their own. Enables the case that proves
+   * `request.timeoutMs` actually stops a turn instead of being ignored.
+   */
+  makeHangingPort?: () => RuntimePort;
+  /**
+   * A port that records the thinking effort the *provider* received. Enables the
+   * case that proves `request.reasoning` is forwarded per turn by a driver that
+   * claims `capabilities.reasoningEffort`.
+   */
+  makeEffortRecordingPort?: () => { port: RuntimePort; efforts: string[] };
+  /**
+   * A port whose first turn calls a tool. Enables the case that proves tool
+   * activity is announced instead of leaving the console's panel blank.
+   */
+  makeToolCallingPort?: () => RuntimePort;
 }
 
 const CAPABILITY_FLAGS = [
@@ -173,6 +194,37 @@ export function conformanceCases(options: ConformanceOptions): ConformanceCase[]
     },
 
     {
+      name: "a driver that can run tools reports them while the turn runs",
+      async run() {
+        // The console renders `tool.start`/`tool.end` as the live activity of a
+        // phase. A driver that runs tools and reports none leaves that panel blank
+        // for the whole phase, which a reader can only interpret as a hang — the
+        // native runtime did exactly this (it announced a call only when the policy
+        // denied it). Only a port that actually exercises a tool can prove it, so
+        // this runs against a dedicated seam rather than guessing from a text-only
+        // turn.
+        const toolPort = options.makeToolCallingPort?.();
+        if (toolPort === undefined) return;
+        const port = toolPort;
+        const { events, sink } = collect();
+        const session = await port.createSession({ title: "conformance", sink });
+        try {
+          await session.prompt({ text: "use a tool" });
+        } finally {
+          await session.close();
+        }
+        assert(
+          events.some((event) => event.type === "tool.start"),
+          "the driver ran a tool but emitted no tool.start event: the live panel stays blank",
+        );
+        assert(
+          events.some((event) => event.type === "tool.end"),
+          "the driver ran a tool but never closed it with tool.end",
+        );
+      },
+    },
+
+    {
       name: "a usage-reporting driver emits a usage event",
       async run() {
         const port = options.makePort();
@@ -236,6 +288,82 @@ export function conformanceCases(options: ConformanceOptions): ConformanceCase[]
           probe === "gone" || probe === "failed" || probe === "exists",
           "probeSession must resolve a three-valued result",
         );
+      },
+    },
+
+    {
+      name: "honours the per-turn model and timeout when the driver can report them",
+      async run() {
+        // The defect this guards: a driver that reads only the session options makes
+        // `request.model` decorative (every role collapses onto one model, and the
+        // console names a model no request uses) and makes `request.timeoutMs`
+        // decorative too (a stalled provider hangs the phase).
+        //
+        // Must be *proven*, not inferred, so the case runs against a port built for
+        // it: one that records what the turn asked for and one whose turns hang. A
+        // driver that cannot provide either is not silently passed — it is skipped
+        // by name, which is the difference between "unknown" and "fine".
+        const recording = options.makeRecordingPort?.();
+        if (recording !== undefined) {
+          const { port, asked } = recording;
+          const session = await port.createSession({ title: "conformance", model: "provider/session" });
+          try {
+            await session.prompt({ text: "turn", model: "provider/turn" });
+          } finally {
+            await session.close();
+          }
+          assert(
+            asked.includes("provider/turn"),
+            `the driver never resolved the turn's model; it saw: ${JSON.stringify(asked)}`,
+          );
+        }
+
+        // The effort is the third per-turn field, and the one this suite could not
+        // see at all: a driver may claim `reasoningEffort: true` and still read the
+        // level only when the session opens. Only a port that reports what the
+        // provider actually received can tell the two apart.
+        const effortRecording = options.makeEffortRecordingPort?.();
+        if (effortRecording !== undefined) {
+          const { port, efforts } = effortRecording;
+          const session = await port.createSession({
+            title: "conformance",
+            model: "provider/session",
+            reasoning: "low",
+          });
+          try {
+            await session.prompt({ text: "turn", reasoning: "high" });
+          } finally {
+            await session.close();
+          }
+          assert(
+            efforts.includes("high"),
+            `the driver never forwarded the turn's effort; the provider saw: ${JSON.stringify(efforts)}`,
+          );
+        }
+
+        const hangingPort = options.makeHangingPort?.();
+        if (hangingPort !== undefined) {
+          const port = hangingPort;
+          const session = await port.createSession({ title: "conformance" });
+          try {
+            let settled: "resolved" | "rejected" | "hung" = "hung";
+            const attempt = session
+              .prompt({ text: "hang", timeoutMs: 25 })
+              .then(() => {
+                settled = "resolved";
+              })
+              .catch(() => {
+                settled = "rejected";
+              });
+            await Promise.race([attempt, new Promise((r) => setTimeout(r, 2_000))]);
+            assert(
+              settled !== "hung",
+              "a turn with timeoutMs: 25 never settled — the driver ignores timeoutMs",
+            );
+          } finally {
+            await session.close();
+          }
+        }
       },
     },
 

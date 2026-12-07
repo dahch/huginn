@@ -16,6 +16,7 @@ import {
   validateStepPrompt,
 } from "./prompts.js";
 import { MAX_EMBEDDED_OUTPUT } from "./context.js";
+import { ROLE_DOC_WRITER, ROLE_REVIEWING, ROLE_SECURITY } from "./instructions.js";
 import { MemoryService } from "@dahch/muninn";
 import type { StepContext } from "./types.js";
 
@@ -292,6 +293,32 @@ describe("step prompt builders (REQ-7)", () => {
     expect(p).toContain("README.md");
   });
 
+
+  it("docSync writes documents and never runs the build", () => {
+    // Seen live: DOC_SYNC spent four minutes running cmake + ctest, writing 518
+    // build artefacts and not one document — re-verifying what VERIFY and
+    // TEST_MODULE had already proved. The phase now says so explicitly.
+    const p = docSyncPrompt(ctx());
+    expect(p).toMatch(/Do NOT build, compile, run tests or execute the project/i);
+    expect(p).toContain("VERIFY and TEST_MODULE");
+  });
+
+  it("keeps the role prompts small enough to be instructions, not reading", () => {
+    // Budget, not vanity: SECURE_CHECK carried 7 185 chars (~1 800 tokens) of role
+    // text per turn, half of it a Java/Spring playbook for a C++/CMake repository.
+    // A prompt that lectures on what the model already knows competes with the task.
+    //
+    // Measured on the BLOCKS, not the assembled prompt: the latter also carries the
+    // resolved diff, so its size depends on the repository and not on us.
+    const budgets: Array<[string, string, number]> = [
+      ["ROLE_SECURITY", ROLE_SECURITY, 1_900],
+      ["ROLE_REVIEWING", ROLE_REVIEWING, 1_600],
+      ["ROLE_DOC_WRITER", ROLE_DOC_WRITER, 1_400],
+    ];
+    for (const [name, block, budget] of budgets) {
+      expect(block.length, `${name} is ${block.length} chars`).toBeLessThan(budget);
+    }
+  });
   it("commitAllPrompt asks for semantic commits", () => {
     const p = commitAllPrompt(ctx());
     expect(p).toContain("semantic commits");

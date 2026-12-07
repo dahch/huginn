@@ -145,11 +145,21 @@ describe("policy: read-only phases", () => {
   });
 
   it("allows writes in the phases that own the change", () => {
-    for (const phase of ["EXECUTE", "FIX_VALIDATE", "DOC_SYNC", "TEST_MODULE"] as const) {
+    for (const phase of ["EXECUTE", "FIX_VALIDATE", "TEST_MODULE"] as const) {
       expect(decideToolCall("write_file", { path: "src/x.ts", content: "x" }, { workspaceRoot: workspace, phase })).toEqual({
         type: "allow",
       });
     }
+    // DOC_SYNC owns the DOCUMENTS, not the change: it may still write, but only
+    // markdown. It used to appear in this list, which is how a doc-sync turn was
+    // free to rewrite source (or, in the case that surfaced it, to run the build).
+    expect(decideToolCall("write_file", { path: "src/x.ts", content: "x" }, { workspaceRoot: workspace, phase: "DOC_SYNC" })).toEqual({
+      type: "deny",
+      denial: expect.objectContaining({ code: "phase-writes-documents" }),
+    });
+    expect(decideToolCall("write_file", { path: "README.md", content: "x" }, { workspaceRoot: workspace, phase: "DOC_SYNC" })).toEqual({
+      type: "allow",
+    });
   });
 
   it("lets a caller override the phase determination explicitly", () => {
@@ -283,5 +293,29 @@ describe("policy: what the prompt and the receipt say", () => {
     expect(rules).toContain("read-only-phase");
     expect(rules).toContain("tool-budget");
     expect(rules).toContain("user-command-rules");
+  });
+});
+
+describe("policy: DOC_SYNC writes documents only", () => {
+  it("allows a markdown document and refuses source", () => {
+    // The phase must edit files, so it cannot be read-only; that used to leave it
+    // free to rewrite source. Its contract is "synchronise the docs", and every
+    // artifact it legitimately produces is markdown.
+    for (const path of ["README.md", "docs/packaging.md", "DESIGN.MD"]) {
+      expect(decideToolCall("write_file", { path, content: "x" }, { workspaceRoot: workspace, phase: "DOC_SYNC" })).toEqual({
+        type: "allow",
+      });
+    }
+    for (const path of ["src/main.ts", "cmake/Validate.cmake", "package.json"]) {
+      const denial = denyOf("write_file", { path, content: "x" }, { workspaceRoot: workspace, phase: "DOC_SYNC" });
+      expect(denial.code, path).toBe("phase-writes-documents");
+      expect(denial.reason).toContain("documentation");
+    }
+  });
+
+  it("leaves every other phase free to write source", () => {
+    expect(decideToolCall("write_file", { path: "src/x.ts", content: "x" }, { workspaceRoot: workspace, phase: "EXECUTE" })).toEqual({
+      type: "allow",
+    });
   });
 });

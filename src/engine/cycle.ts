@@ -26,6 +26,7 @@ import {
   type Remediation,
 } from "./phases";
 import { extractJson, parseValidateStepVerdict, parseSpecAuditVerdict, parseAuditGateVerdict, judgePhase } from "./gate";
+import { normalizeStructuredVerdict } from "./verdict";
 import { hasCorrectionPlan, type CorrectionPlan } from "./correctionPlan";
 import { collectJudgeEvidence, formatJudgeEvidence } from "./judgeContext";
 import { resolveRoleAgents } from "./roles";
@@ -196,6 +197,13 @@ export interface GateInput {
   auditStatus?: Verdict | null;
   /** `spec-audit` / `validate-step` / legacy `judge`: the deterministic parser result. */
   parsed?: Verdict | null;
+  /**
+   * The model the phase runs on (ADR-80). It decides whether a second call means
+   * anything: on a `judge`-owned gate the "second opinion" would be the same model
+   * re-reading the report it just wrote, while on an `executor`-owned one it is a
+   * different reader of the author's work — a real check.
+   */
+  role?: RoleName | "none";
 }
 
 /**
@@ -220,8 +228,31 @@ export function gateDecision(input: GateInput): { verdict: Verdict; judge: boole
   // action items are unconsumable (`fixPhase === null`).
   const marker = input.auditStatus ?? null;
   if (!input.blocking) return { verdict: marker ?? "blocked", judge: false };
+  // The report's own marker decides, and nothing re-asks the model to confirm it.
+  //
+  // The second call existed to turn a prose report into structured action items.
+  // That trade is wrong now: `REVIEW` and `SECURE_CHECK` already run on the judge
+  // model (ADR-80), so re-classifying their own verdict asks the same model to
+  // agree with itself — and it can only make things worse, because
+  // `mergeAuditVerdict` takes the more severe of the two. Worse still, a `warning`
+  // paid a full model turn and a run could hang there with its report already on
+  // disk (seen live: six silent minutes on a REVIEW warning).
+  //
+  // A blocked gate is diagnosed by the THINKER, which proposes the fix and the
+  // executor applies it: that is where structured remediation comes from, not from
+  // a second opinion on the verdict. Only a MISSING marker still costs a turn,
+  // because then the report said nothing at all and failing closed blind would be
+  // worse than asking.
+  if (marker === null) return { verdict: "blocked", judge: true };
+  // A green report is done: nothing to classify, nothing to escalate.
   if (marker === "pass") return { verdict: "pass", judge: false };
-  return { verdict: marker ?? "blocked", judge: true };
+  // A non-green marker on a gate the EXECUTOR owns is worth an independent read:
+  // the judge is a different model than the one that wrote the report, and
+  // `mergeAuditVerdict` lets it escalate (a "warning" it disagrees with becomes
+  // "blocked"). On a `judge`-owned gate that value disappears — the call would ask
+  // the author to grade itself — so it is skipped.
+  if (input.role === "executor") return { verdict: marker, judge: true };
+  return { verdict: marker, judge: false };
 }
 
 /** The marker is the floor; the judge may only escalate it (mirrors `computeValidateVerdict`). */
@@ -329,6 +360,13 @@ function pipelineFor(
 }
 
 const PAUSE_POLL_MS = 200;
+/**
+ * How long to wait before re-running a phase that THREW, multiplied by the attempt
+ * number. A transient provider fault deserves a second chance; it does not deserve
+ * four attempts in 90 ms, which is what the retry loop used to spend (the failure is
+ * deterministic in that case, and the loop now stops early anyway).
+ */
+const RETRY_BACKOFF_MS = 750;
 const SUMMARY_MAX_LENGTH = 300;
 const MAX_JUDGE_ACTION_ITEMS = 8;
 
@@ -354,6 +392,32 @@ export interface CycleEngineOptions {
   portFactory?: (agent: string) => RuntimePort | IAgentRuntime;
 }
 
+/**
+ * The findings a report left behind, whatever shape it used.
+ *
+ * A native runtime answers in the forced schema (`{"findings": [...]}`); a
+ * subprocess runtime writes prose under a `### Findings` heading. Both end up on
+ * the record for a `warning`, because a warning lets the run continue and the
+ * problems it named would otherwise vanish with the report.
+ */
+function findingsOf(report: string): string[] {
+  const structured = normalizeStructuredVerdict(extractJson(report));
+  if (structured && structured.findings.length > 0) return structured.findings;
+  const heading = /^#{1,4}\s*(findings|issues|problems)\b.*$/im.exec(report);
+  if (!heading) return [];
+  const rest = report.slice(heading.index + heading[0].length);
+  const next = /^#{1,4}\s/m.exec(rest);
+  const section = next ? rest.slice(0, next.index) : rest;
+  return section
+    .split("\n")
+    .map((line) => line.replace(/^\s*[-*+]\s+/, "").trim())
+    .filter((line) => line !== "" && !line.startsWith("```"))
+    .slice(0, MAX_DEFERRED_FINDINGS);
+}
+
+/** How many deferred findings are kept on one history entry. */
+const MAX_DEFERRED_FINDINGS = 20;
+
 export class CycleEngine {
   private cfg: RunConfig;
   readonly runtime: RuntimePort;
@@ -365,6 +429,14 @@ export class CycleEngine {
    * its own phase opened, not whichever phase started last.
    */
   private sessionStack: RuntimeSession[] = [];
+  /**
+   * Callbacks waiting for the run to be aborted.
+   *
+   * A concurrent stage waits for several phases at once; without a signal to leave
+   * early, an abort had to wait for the slowest member's interrupt to land — and a
+   * driver that never answers meant the stage never ended.
+   */
+  private abortWaiters = new Set<() => void>();
   private get activeSession(): RuntimeSession | undefined {
     return this.sessionStack.at(-1);
   }
@@ -612,11 +684,21 @@ export class CycleEngine {
     this.abortRequested = true;
     this.outcome = { reason: "aborted" };
     this.decisions.resolveAll("abort");
+    // Wake anything waiting on the abort, so a stage can stop waiting for phases
+    // whose interrupts may take a while to be honoured.
+    for (const waiter of [...this.abortWaiters]) waiter();
     // Interrupt the in-flight agent request so the loop can observe the abort
     // immediately instead of waiting out a long phase timeout: aborting the
     // session server-side rejects the pending `session.prompt`/`command`.
-    if (this.activeSession) {
-      void this.activeSession.interrupt("aborted by the engine");
+    //
+    // EVERY open session, not only `activeSession`: a concurrent stage has two or
+    // three phases in flight, and interrupting just the top of the stack left its
+    // siblings running — Esc looked dead until the slowest audit finished.
+    const open = [...this.sessionStack];
+    if (open.length > 0) {
+      for (const session of open) {
+        void session.interrupt("aborted by the engine");
+      }
     } else if (this.state.iterationSessionId && this.runtime.abortSession) {
       void this.runtime.abortSession(this.state.iterationSessionId);
     }
@@ -1827,7 +1909,10 @@ export class CycleEngine {
     });
     const sessionDirectory = ctx.directory ?? ctx.projectPath;
     // The judge turn reads the increment from the same tree this phase writes to,
-    // so a review of a sandbox sees the sandbox (ADR-80).
+    // so a review of a sandbox sees the sandbox (ADR-80). These two cursors stay
+    // engine-wide on purpose: they are only read by the *sequential* judge path,
+    // and a concurrent stage passes its own directory/base commit explicitly
+    // through the phase context instead of racing on them.
     this.currentDirectory = sessionDirectory;
     if (ctx.baseCommit) this.currentBaseCommit = ctx.baseCommit;
     const session = await runtime.createSession({
@@ -2075,6 +2160,7 @@ export class CycleEngine {
       const model = this.modelFor(step);
 
       let result: GatedPhaseResult;
+      let firstFailure: string | undefined;
       try {
         result = await this.runOnce(step, ctx, sessionId, iteration, curAttempt, model);
       } catch (err) {
@@ -2088,8 +2174,30 @@ export class CycleEngine {
           timestamp: new Date().toISOString(),
         });
         this.recordError(iteration.index, step, curAttempt, sessionId, formatModel(model), msg);
+        if (firstFailure === undefined) firstFailure = msg;
         this.persist();
-        if (attemptRun < this.cfg.maxRetries) continue;
+        // A deterministic failure is not a transient one.
+        //
+        // Found live: four REVIEW attempts 30 ms apart, each failing with the same
+        // "Tool result … has empty content". The retry budget exists for a provider
+        // stall, a timeout or a 5xx — something a second attempt could survive — and
+        // spending it on an error that reproduces in milliseconds only multiplies the
+        // failure entries and the billed calls. The backoff starts here and doubles,
+        // so a transient fault still gets its retries while a repeatable one surfaces
+        // to the human after the first repeat instead of after the fourth.
+        if (attemptRun >= 1 && msg === firstFailure) {
+          events.emit("log", {
+            level: "warn",
+            message:
+              `[${step.phase}] the same failure repeated on attempt ${curAttempt}; stopping the retries — this is deterministic, not transient`,
+            timestamp: new Date().toISOString(),
+          });
+          attemptRun = this.cfg.maxRetries;
+        }
+        if (attemptRun < this.cfg.maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS * (attemptRun + 1)));
+          continue;
+        }
         const decision = await this.requestDecision({
           id: crypto.randomUUID(),
           kind: "gate-blocked",
@@ -2129,10 +2237,16 @@ export class CycleEngine {
         structural,
         auditStatus: marker,
         parsed,
+        role: step.role,
       });
       let verdict = gate.verdict;
       if (gate.judge) {
-        const judge = await this.runJudge(step, result, sessionId);
+        // The judge turn runs on THIS phase's session, not on whatever is on top
+        // of `sessionStack`: inside a concurrent stage two phases are open at
+        // once, and `activeSession` is whichever started last — so the judge used
+        // to be sent down a session that was still busy with its own audit, and
+        // the SDK refused it with "Agent is already processing an invocation".
+        const judge = await this.runJudge(step, result, ctx.session, sessionId);
         verdict = mergeAuditVerdict(marker ?? null, judge.status);
       }
       result.verdict = verdict;
@@ -2210,12 +2324,16 @@ export class CycleEngine {
 
         const tactical = step.fixPhase === "FIX_VERIFY" || step.fixPhase === "FIX_TEST";
         const direct = tactical && curAttempt === 1;
-        // The judge already decided the corrections for a judge-owned gate, so a
-        // `REVIEW`/`SECURE_CHECK` block goes straight to the executor with that
-        // plan: paying the architect to re-diagnose a decision the judge just made
-        // is how a fix round turned into a rewrite (ADR-80). A gate with no plan
-        // keeps the previous diagnosis path untouched.
-        const judged = step.role === "judge" && hasCorrectionPlan(result.correctionPlan);
+        // A blocked gate is diagnosed by the THINKER, always.
+        //
+        // ADR-80 used to skip that for a judge-owned gate that carried a
+        // `correctionPlan`, on the theory that re-diagnosing a decision the judge
+        // had just made turned a fix into a rewrite. In practice the plan came from
+        // a second model call that could also disagree with the verdict itself, and
+        // the review's own findings are evidence, not a plan: they say what is
+        // wrong, never what to change and how to prove it. The thinker reads the
+        // reason, proposes the fix, and the executor applies it.
+        const judged = false;
         // The evidence of the previous fix attempt travels with a re-run: a second
         // judge round must see what the executor actually did, not the same
         // report twice (ADR-80). Read from the report the fix turn persisted, so
@@ -2323,9 +2441,16 @@ export class CycleEngine {
   private async runJudge(
     step: PipelineStep,
     result: GatedPhaseResult,
+    /**
+     * The session the phase itself ran on. Passed in rather than read from the
+     * stack because a concurrent stage has several sessions open: the judge must
+     * speak through its own phase's session, which is idle by the time the gate
+     * is decided, or a second invocation races the audit still in flight.
+     */
+    phaseSession: RuntimeSession | undefined,
     sessionId: string,
   ): Promise<Awaited<ReturnType<typeof judgePhase>>> {
-    const session = this.activeSession;
+    const session = phaseSession ?? this.activeSession;
     if (!session) {
       throw new Error("No agent session available for judge phase");
     }
@@ -2492,6 +2617,10 @@ export class CycleEngine {
       phase: step.phase,
       attempt,
       verdict: result.verdict,
+      // A warning continues, so nothing would ever look at what it complained
+      // about: the findings travelled in the report prose and died there. Keep
+      // them on the record, so a later phase or session can act on them.
+      ...(result.verdict === "warning" ? { findings: findingsOf(result.raw) } : {}),
       model: result.model,
       sessionId: result.sessionId,
       messageId: result.messageId,
@@ -2707,12 +2836,38 @@ export class CycleEngine {
       this.persist();
     }
 
-    const settled = await Promise.allSettled(
+    const members = Promise.allSettled(
       entries.map(async ({ step }) => {
         const verdict = await this.runPhaseIsolated(step, ctx, iteration);
         return { phase: step.phase, verdict };
       }),
     );
+
+    // An abort must not wait for the stage to drain. A driver that cannot be
+    // interrupted promptly (a guest CLI that never returns, a provider that stops
+    // answering) would otherwise hold the whole run hostage: Esc set
+    // `abortRequested`, but `Promise.allSettled` below still awaited every member,
+    // which is exactly "I pressed Esc and nothing happened". The members keep
+    // running in the background until their own interrupt lands; the run moves on.
+    const abortedEarly = await new Promise<true | null>((resolve) => {
+      if (this.abortRequested) return resolve(true);
+      this.abortWaiters.add(() => resolve(true));
+      void members.then(() => resolve(null));
+    });
+    this.abortWaiters.clear();
+    if (abortedEarly || this.abortRequested) {
+      // Do not leave the stage's promise unhandled: its members still reject when
+      // their interrupts land.
+      void members.catch(() => undefined);
+      // A deliberate abort is not a failed audit. The interrupt rejects each
+      // member's `prompt`, so without this an Esc during a concurrent stage was
+      // reported as "[concurrency] a concurrent audit failed: the turn was
+      // interrupted", and the stage recorded a BLOCKED verdict for a gate nobody
+      // judged.
+      this.persist();
+      return;
+    }
+    const settled = await members;
 
     let blocked = false;
     for (const outcome of settled) {
@@ -2886,6 +3041,13 @@ export class CycleEngine {
       sessionId: "",
       messageId: res.messageId,
       summary: sanitizeTerminalText(`${prefix}${res.text}`).slice(0, SUMMARY_MAX_LENGTH),
+      // A fix or diagnosis turn *ran*, and the history is what the console reads to
+      // label the last result. Leaving this undefined made a diagnosis the most
+      // recent entry with no verdict at all, so the panel said `verdict: n/a` — the
+      // one thing a reader takes as "the run does not know what happened". A turn
+      // that is bookkeeping over a gate the gate already judged is a `pass`: it
+      // completed, and it never overrides the gate's own verdict.
+      verdict: "pass",
       ...(opts.reportPath ? { reportPath: opts.reportPath } : {}),
       startedAt: now,
       finishedAt: now,
@@ -2935,7 +3097,11 @@ export class CycleEngine {
       iteration,
       phase: step.phase,
       attempt,
-      verdict: "blocked",
+      // A phase that THREW produced no verdict: no gate ran, nobody judged the
+      // increment. Recording `blocked` invented four identical judgments out of one
+      // failing call (found live: four REVIEW "blocked" attempts 30 ms apart, when
+      // the phase was failing before it ever reached the model). The history now
+      // says what happened — an error — and the verdict stays absent.
       model,
       sessionId,
       messageId: "",

@@ -86,8 +86,16 @@ interface TrackedPrompt {
 function makeTrackingRuntime(opts: {
   body?: (text: string) => string;
   hold?: (text: string) => Promise<void> | undefined;
-} = {}): { runtime: IAgentRuntime; prompts: TrackedPrompt[]; inFlight: () => number } {
+} = {}): {
+  runtime: IAgentRuntime;
+  prompts: TrackedPrompt[];
+  inFlight: () => number;
+  /** Interrupts the engine sent, one entry per session it asked to stop. */
+  interrupts: () => readonly string[];
+} {
   const prompts: TrackedPrompt[] = [];
+  /** Every `interrupt()` the engine issued, across every session it opened. */
+  const openedInterrupts: string[] = [];
   let live = 0;
   const session: IAgentSession = {
     id: "ses_concurrency",
@@ -124,8 +132,18 @@ function makeTrackingRuntime(opts: {
       // One session per phase: the role's model is chosen here, which is exactly
       // what this test asserts.
       sessionModel = options?.model;
+      const interrupts: string[] = [];
       return {
         ...session,
+        /**
+         * `LegacyRuntimeAdapter` implements the port's `interrupt()` by calling the
+         * legacy session's `abort()`, so recording HERE is what observes an engine
+         * abort: a mock with no `abort` cannot see one at all.
+         */
+        async abort() {
+          interrupts.push(options?.model ?? "session");
+          openedInterrupts.push(options?.model ?? "session");
+        },
         async prompt(text: string, promptOptions?: { model?: string }) {
           prompts.push({
             text,
@@ -147,7 +165,7 @@ function makeTrackingRuntime(opts: {
       };
     },
   };
-  return { runtime, prompts, inFlight: () => live };
+  return { runtime, prompts, inFlight: () => live, interrupts: () => openedInterrupts };
 }
 
 describe("per-role runtimes", () => {
@@ -221,6 +239,47 @@ describe("per-role runtimes", () => {
 });
 
 describe("concurrent read-only audits", () => {
+  it("overlaps SDD's spec audit and review, which the profile now declares adjacent", async () => {
+    // SDD used to run VALIDATE_STEP before TEST_MODULE, which put a writer
+    // between its two read-only audits and left the cycle with nothing to
+    // overlap. The profile now runs the suite first — the order `quality` has
+    // always shipped — so the pair is adjacent and must overlap for real.
+    //
+    // Each prompt yields for a few milliseconds (rather than a barrier holding
+    // both open) because the overlap is what is being measured: if the two
+    // audits were serialized, the second would start after the first resolved
+    // and the peak would stay at 1.
+    let peak = 0;
+    const isSddAudit = (text: string): boolean =>
+      text.includes("## Task: audit this iteration's increment") ||
+      text.includes("expert code reviewer");
+    const { runtime, inFlight } = makeTrackingRuntime({
+      hold: (text) =>
+        isSddAudit(text)
+          ? new Promise<void>((resolve) => {
+              peak = Math.max(peak, inFlight());
+              setTimeout(resolve, 15);
+            })
+          : undefined,
+    });
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ profile: "sdd" }),
+      runtime,
+      plan: makePlan(),
+    });
+    const outcome = await engine.run();
+
+    expect(outcome.reason).toBe("completed");
+    expect(peak).toBeGreaterThanOrEqual(2);
+    const phases = engine.getState().history.map((h) => h.phase);
+    expect(phases).toContain("VALIDATE_STEP");
+    expect(phases).toContain("REVIEW");
+    // The gate order the profile declares is still the order that ran.
+    expect(phases.indexOf("TEST_MODULE")).toBeLessThan(phases.indexOf("VALIDATE_STEP"));
+    expect(phases.indexOf("VALIDATE_STEP")).toBeLessThan(phases.indexOf("REVIEW"));
+  });
+
   it("runs SECURE_CHECK and REVIEW at the same time, on the same worktree", async () => {
     let peak = 0;
     let release!: () => void;
@@ -388,3 +447,166 @@ describe("concurrent read-only audits", () => {
     void state;
   });
 });
+
+describe("concurrent stage: the judge turn does not race its own audit", () => {
+  it("judges a blocked audit on that audit's session, not on its neighbour's", async () => {
+    // The regression: `runJudge` read `this.activeSession` — the top of the
+    // session stack. Inside a concurrent stage two sessions are open at once, so a
+    // blocked `SECURE_CHECK` asked the *REVIEW* session (still running) for a
+    // judge turn, and the SDK refused with "Agent is already processing an
+    // invocation". A session that is invoked twice is the bug; this test makes that
+    // impossible to reintroduce by counting invocations per session.
+    const invocations = new Map<string, number>();
+    let peakPerSession = 0;
+    let sessionSeq = 0;
+    const isJudgePrompt = (text: string): boolean =>
+      text.includes("### Audit status:") && !text.includes("senior application security engineer");
+
+    const { runtime } = makeTrackingRuntime({
+      // The security audit blocks so the gate pays for a judge turn; the judge
+      // prompt also yields so the two phases really overlap in time.
+      body: (text) =>
+        text.includes("senior application security engineer")
+          ? "## Audit Report\n\n### Audit status: 🔴 BLOCKED\n\n🙛 BLOCKED — leak"
+          : replyFor(text),
+      hold: () => new Promise<void>((resolve) => setTimeout(resolve, 20)),
+    });
+
+    // Wrap createSession so every session counts its own concurrent invocations.
+    const wrapped: IAgentRuntime = {
+      ...runtime,
+      async createSession(options) {
+        const inner = await runtime.createSession(options);
+        // The shared mock reuses one id for every session; give each a distinct
+        // one so "two invocations on the SAME session" is measurable at all.
+        const sessionKey = `s${sessionSeq += 1}`;
+        return {
+          ...inner,
+          id: sessionKey,
+          async prompt(text: string, promptOptions?: { model?: string }) {
+            // `in flight`, not `ever called`: sequential turns on one session are
+            // fine, two overlapping ones are the bug the SDK rejects.
+            const live = (invocations.get(sessionKey) ?? 0) + 1;
+            invocations.set(sessionKey, live);
+            peakPerSession = Math.max(peakPerSession, live);
+            try {
+              return await inner.prompt(text, promptOptions);
+            } finally {
+              invocations.set(sessionKey, live - 1);
+            }
+          },
+        };
+      },
+    };
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ profile: "quality", maxRetries: 0 }),
+      runtime: wrapped,
+      plan: makePlan(),
+    });
+    const off = events.on("decision", (req) => {
+      engine.resolveDecision("continue");
+      void req;
+    });
+    try {
+      await engine.run();
+    } finally {
+      off();
+    }
+
+    // No session was ever invoked twice at the same time — the defect surfaced as
+    // the SDK's ConcurrencyInvocationError instead.
+    expect(peakPerSession).toBe(1);
+    const phases = engine.getState().history.map((h) => h.phase);
+    expect(phases).toContain("SECURE_CHECK");
+    expect(phases).toContain("REVIEW");
+    void isJudgePrompt;
+  }, 30_000);
+});
+
+
+describe("aborting a run", () => {
+  it("stops every session in a concurrent stage, not only the top of the stack", async () => {
+    // Esc used to interrupt `activeSession` — the top of the session stack. In a
+    // concurrent stage two or three phases are open, so its siblings kept running
+    // and the key looked dead until the slowest audit finished. Every open session
+    // must be interrupted.
+    let seq = 0;
+    let inFlight = 0;
+    let bothLive!: () => void;
+    const bothInFlight = new Promise<void>((resolve) => (bothLive = resolve));
+    const isAudit = (text: string): boolean =>
+      text.includes("## Task: audit this iteration's increment") ||
+      text.includes("senior application security engineer") ||
+      text.includes("expert code reviewer");
+    const { runtime, interrupts } = makeTrackingRuntime({
+      // Hold exactly the audits, and only start the clock once both are live, so
+      // the abort always lands *inside* the concurrent stage.
+      hold: (text) => {
+        if (!isAudit(text)) return undefined;
+        inFlight += 1;
+        if (inFlight >= 2) bothLive();
+        return bothInFlight;
+      },
+    });
+
+    const engine = new CycleEngine({
+      cfg: makeCfg({ profile: "quality", maxRetries: 0 }),
+      runtime,
+      plan: makePlan(),
+    });
+    const running = engine.run();
+    // Wait until the stage is genuinely mid-flight, then abort.
+    await Promise.race([bothInFlight, new Promise((r) => setTimeout(r, 8_000))]);
+    engine.requestAbort();
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Every open session was told to stop, not just the last one opened.
+    expect(inFlight).toBeGreaterThanOrEqual(2);
+    expect(interrupts().length).toBeGreaterThanOrEqual(2);
+    void running;
+    void seq;
+  }, 20_000);
+
+  it("reports an abort during a concurrent stage as an abort, not a blocked audit", async () => {
+    // Same deterministic opening as the test above: the run is aborted from
+    // *inside* the concurrent stage, so the stage is what receives the abort.
+    let inFlight = 0;
+    let bothLive!: () => void;
+    const bothInFlight = new Promise<void>((resolve) => (bothLive = resolve));
+    const isAudit = (text: string): boolean =>
+      text.includes("## Task: audit this iteration's increment") ||
+      text.includes("senior application security engineer") ||
+      text.includes("expert code reviewer");
+    const { runtime } = makeTrackingRuntime({
+      hold: (text) => {
+        if (!isAudit(text)) return undefined;
+        inFlight += 1;
+        if (inFlight >= 2) bothLive();
+        // The prompt stays pending: the engine must NOT need it to resolve before
+        // it reports the abort.
+        return new Promise<void>(() => {});
+      },
+    });
+    const engine = new CycleEngine({
+      cfg: makeCfg({ profile: "quality", maxRetries: 0 }),
+      runtime,
+      plan: makePlan(),
+    });
+    const logs: string[] = [];
+    const off = events.on("log", (e) => logs.push(e.message));
+    const running = engine.run();
+    await Promise.race([bothInFlight, new Promise((r) => setTimeout(r, 8_000))]);
+    engine.requestAbort();
+    const outcome = await Promise.race([
+      running,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the run did not stop on abort")), 5_000)),
+    ]);
+    off();
+
+    expect(outcome.reason).toBe("aborted");
+    // A deliberate abort must not be dressed up as a failed audit.
+    expect(logs.some((m) => m.includes("a concurrent audit failed"))).toBe(false);
+  }, 20_000);
+});
+
