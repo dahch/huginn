@@ -73,6 +73,16 @@ const AUDIT_STATUS_GLYPH: Partial<Record<Verdict, string>> = {
   blocked: "🔴 BLOCKED",
 };
 
+/**
+ * How many tool calls DOC_SYNC may make before it has to write.
+ *
+ * Sized for the real job — read the diff, read a few documents, edit them — with
+ * room to spare, not for an audit of the documentation set against the whole
+ * codebase. A phase that hits this ceiling is told to stop exploring and write what
+ * it has, so the run always reaches COMMIT_ALL.
+ */
+const DOC_SYNC_CALL_BUDGET = 40;
+
 /** The capability set, declared rather than implied, and all of it true. */
 const CAPABILITIES: RuntimeCapabilities = {
   inProcess: true,
@@ -586,6 +596,11 @@ export function createNativePort(
         workspaceRoot,
         ...(phase !== undefined ? { phase } : {}),
         config: policyFile.config,
+        // DOC_SYNC gets a ceiling: its job is to update the documents this diff
+        // invalidated, and it was spending eleven minutes grepping source with one
+        // call per turn while writing nothing. Every other phase keeps the user's
+        // own budget (0 = none) — bounding EXECUTE or REVIEW would cut real work.
+        ...(phase === "DOC_SYNC" ? { maxCalls: DOC_SYNC_CALL_BUDGET } : {}),
         commandTimeoutMs: 15 * 60_000,
         // The console's live output panel is what a reader watches during a long
         // phase; a driver that reports nothing is a blank panel for minutes, which

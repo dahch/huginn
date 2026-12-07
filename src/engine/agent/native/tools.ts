@@ -7,6 +7,7 @@ import {
   policyPromptBlock,
   type PolicyConfig,
   type PolicyContext,
+  type PolicyDecision,
   type PolicyDenial,
 } from "../../policy";
 import { editTextFile, listDirectory, readTextFile, searchFiles, writeTextFile } from "./fs";
@@ -58,6 +59,15 @@ export interface NativeToolsetOptions {
   readonly workspaceRoot: string;
   readonly phase?: PhaseName;
   readonly config?: PolicyConfig;
+  /**
+   * A hard ceiling on calls for this phase, when the engine sets one.
+   *
+   * The tool budget is otherwise a user policy (`maxToolCallsPerPhase`, 0 = none).
+   * This is the engine's own backstop for a phase that can otherwise explore
+   * without end: DOC_SYNC spent eleven minutes reading source with one `grep` per
+   * turn and wrote no document at all.
+   */
+  readonly maxCalls?: number;
   /** Wall-clock bound for one `run_command`. */
   readonly commandTimeoutMs?: number;
   /** Called for every call, in order, so the driver can stream and record. */
@@ -143,7 +153,21 @@ export class NativeToolset {
   ): Promise<T | string> {
     const startedAt = Date.now();
     const ordinal = this.calls.length + 1;
-    const decision = decideToolCall(name, input, this.context());
+    const budget = this.options.maxCalls ?? 0;
+    // The engine's ceiling is checked before the policy's, so a phase budget cannot
+    // be raised by a project policy file: it is what stops the phase, not a hint.
+    const decision: PolicyDecision =
+      budget > 0 && this.calls.length >= budget
+        ? {
+            type: "deny",
+            denial: {
+              code: "budget-exhausted",
+              tool: name,
+              detail: `${this.calls.length} calls`,
+              reason: `this phase reached its budget of ${budget} tool calls; stop exploring and write what you have`,
+            },
+          }
+        : decideToolCall(name, input, this.context());
 
     if (decision.type === "deny") {
       const call: RecordedToolCall = {

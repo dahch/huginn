@@ -60,6 +60,23 @@ describe("native toolset: the work", () => {
     expect(readFileSync(join(workspace, "src", "discount.ts"), "utf8")).toBe("export const x = 1;\n");
   });
 
+
+  it("stops at the engine ceiling even when the project policy sets none", async () => {
+    // DOC_SYNC spent eleven minutes reading source, one grep per turn, and wrote no
+    // document: its job is bounded, so the engine bounds it. A project policy file
+    // must not be able to raise the ceiling — it is a stop, not a hint.
+    const tools = makeToolset({
+      phase: "DOC_SYNC",
+      maxCalls: 2,
+      config: { maxToolCallsPerPhase: 0 },
+    }).tools(sdkTool);
+
+    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("total");
+    expect(await call(tools, "read_file", { path: "src/cart.ts" })).toContain("total");
+    const refused = await call(tools, "read_file", { path: "src/cart.ts" });
+    expect(refused).toContain("budget");
+    expect(refused).toContain("40".length > 0 ? "2" : "2");
+  });
   it("edits a file through the tool", async () => {
     const tools = makeToolset().tools(sdkTool);
     await call(tools, "write_file", { path: "src/e.ts", content: "const a = 1;\n" });
