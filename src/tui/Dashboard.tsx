@@ -889,6 +889,7 @@ export function Dashboard({
               phases={ui.phases}
               currentPhase={ui.currentPhase}
               phaseElapsed={phaseElapsed}
+              now={now}
               spinner={spinner}
               height={middleHeight}
               profile={cfg.profile}
@@ -1141,6 +1142,7 @@ function PipelineCard({
   phases,
   currentPhase,
   phaseElapsed,
+  now,
   spinner,
   height,
   profile,
@@ -1150,6 +1152,8 @@ function PipelineCard({
   phases: Record<string, PhaseStatus>;
   currentPhase: string;
   phaseElapsed: number;
+  /** Wall clock for this frame, so each running phase shows its OWN elapsed time. */
+  now: number;
   spinner: string;
   height?: number;
   /** The active methodology profile — it owns the order, not this panel. */
@@ -1213,6 +1217,12 @@ function PipelineCard({
         const st = phases[name];
         const isCurrent = name === currentPhase;
         const isFix = name.startsWith("FIX");
+        // Same definition the header uses: announced and not yet judged. `undefined`
+        // means it has not started, so it stays a pending dot.
+        const running =
+          st !== undefined && st.startedAt !== undefined && st.verdict === undefined
+            ? st.startedAt
+            : undefined;
 
         let icon: string = STATUS_GLYPHS.pending;
         let color: string | undefined = THEME.muted;
@@ -1239,10 +1249,14 @@ function PipelineCard({
                 : st.verdict === "blocked"
                   ? "blocked"
                   : "skip";
-        } else if (isCurrent) {
+        } else if (running !== undefined) {
+          // EVERY phase in flight gets the spinner, not only the last one to
+          // announce itself: a concurrent stage runs several, and showing one
+          // spinner beside two "pending" dots said the wrong thing about work that
+          // was already happening. Each carries its OWN elapsed time.
           icon = spinner;
           color = isFix ? THEME.thinker : THEME.accentStrong;
-          badge = `(${formatDurationSec(phaseElapsed)})`;
+          badge = `(${formatDurationSec(Math.max(0, now - running))})`;
         }
 
         // The pipeline reads as a journey, not a list: every phase hangs off the

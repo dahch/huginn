@@ -964,6 +964,38 @@ describe("run dashboard controls", () => {
     expect(rail).toContain("[att 7]");
     expect(rail).not.toContain("(00:00)");
   });
+
+  it("gives the spinner to every phase in flight, not only the last one", async () => {
+    // A concurrent stage runs several phases at once, and the rail showed the
+    // spinner on one of them while the others — genuinely running — kept the
+    // pending dot. The header already named them all; the rail has to agree.
+    const harness = await mountRun(createEngine());
+    events.emit("iterationStart", { iteration: 1, totalIterations: 1, title: "t" });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "VALIDATE_STEP", attempt: 7 });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "SECURE_CHECK", attempt: 8 });
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "REVIEW", attempt: 7 });
+    await tick(140);
+    harness.unmount();
+
+    const rows = harness
+      .output()
+      .split("\n")
+      .filter((line) => /[├└]─/.test(line) && /VALIDATE_STEP|SECURE_CHECK|REVIEW/.test(line));
+    // The header switches to the plural and names the group (it truncates to the
+    // column budget, so assert the shape, not the full list).
+    const output = harness.output();
+    expect(output).toContain("Active Phases:");
+    expect(output).toMatch(/Active Phases:.*VALIDATE_STEP/);
+    // …and the rail spins on each one it draws. The card crops to its height, so
+    // the assertion is "every drawn in-flight row spins", not "three rows exist".
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    for (const row of rows) {
+      expect(row, row.trim()).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+      expect(row, row.trim()).not.toMatch(/·\s+[├└]─/);
+    }
+    // The decisive one: SECURE_CHECK is NOT the current phase, and it spins anyway.
+    expect(rows.some((row) => row.includes("SECURE_CHECK"))).toBe(true);
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {
