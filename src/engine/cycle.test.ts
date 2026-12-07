@@ -12,6 +12,8 @@ import {
   specAuditNeeded,
 } from "./cycle";
 import { events } from "./engineEvents";
+import { phasesForProfile, PROFILE_NAMES, type ProfileName } from "./profiles";
+import type { PhaseName } from "./types";
 import { git } from "./diff";
 import { treeHash } from "./receipts";
 import { WorktreeManager, sandboxPath, type Sandbox, type PromoteResult } from "./worktree";
@@ -1730,4 +1732,58 @@ describe("deferred findings", () => {
       "[MINOR] two docs still describe the old install path",
     ]);
   }, 20_000);
+});
+
+describe("every profile runs, not only huginn", () => {
+  // The cycle was exercised on huginn; a change to the gate, to the diagnosis or to
+  // the read-only rule has to hold for the six siblings too. Each one is driven end
+  // to end with a client that answers PASS to everything, which is the cheapest way
+  // to prove the pipeline is wired and reaches COMMIT_ALL.
+  const passingClient = () =>
+    ({
+      session: {
+        create: async () => ({ id: "ses_test" }),
+        get: async () => ({}),
+        abort: async () => {},
+        prompt: async (params: Record<string, unknown>) => {
+          const body = params.body as { parts?: Array<{ text?: string }> } | undefined;
+          const text = body?.parts?.[0]?.text ?? "";
+          let reply = "REPORT\n\n### Audit status: 🟢 PASS";
+          if (isValidateStepPrompt(text)) reply = VALIDATE_STEP_PASS_REPORT;
+
+          return { info: { id: "msg", error: undefined }, parts: [{ type: "text", text: reply }] };
+        },
+      },
+    }) as unknown as OpencodeClient;
+
+  for (const profile of PROFILE_NAMES) {
+    it(`completes the ${profile} profile`, async () => {
+      const engine = new CycleEngine({
+        cfg: makeCfg({ profile, maxRetries: 1 }),
+        client: passingClient(),
+        plan: makePlan(),
+      });
+      const outcome = await engine.run();
+      expect(outcome.reason, profile).toBe("completed");
+
+      const history = engine.getState().history;
+      // The expectation is written HERE, not read from the profile: deriving it
+      // from `phasesForProfile` would pass even if a profile silently dropped a
+      // phase, because the same bug would feed both sides. A change to a profile
+      // now has to be a deliberate change to this table.
+      const EXPECTED: Record<ProfileName, PhaseName[]> = {
+        huginn: ["SPEC_AUDIT", "EXECUTE", "VERIFY", "VALIDATE_STEP", "TEST_MODULE", "SECURE_CHECK", "REVIEW", "DOC_SYNC", "COMMIT_ALL"],
+        sdd: ["SPEC_AUDIT", "EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "REVIEW", "DOC_SYNC", "VERIFY", "COMMIT_ALL"],
+        odd: ["EXECUTE", "TEST_MODULE", "VERIFY", "COMMIT_ALL"],
+        rdd: ["EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "VERIFY", "COMMIT_ALL"],
+        "strict-tdd": ["TEST_MODULE", "EXECUTE", "TEST_MODULE", "VALIDATE_STEP", "VERIFY", "COMMIT_ALL"],
+        quality: ["EXECUTE", "VERIFY", "TEST_MODULE", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW", "DOC_SYNC", "COMMIT_ALL"],
+        lite: ["EXECUTE", "VERIFY", "COMMIT_ALL"],
+      };
+      expect([...phasesForProfile(profile)], profile).toEqual(EXPECTED[profile]!);
+      for (const phase of new Set(EXPECTED[profile]!)) {
+        expect(history.some((h) => h.phase === phase), `${profile}: ${phase}`).toBe(true);
+      }
+    }, 30_000);
+  }
 });
