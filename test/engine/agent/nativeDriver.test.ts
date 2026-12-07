@@ -989,3 +989,62 @@ describe("native runtime: an escalated verdict explains itself", () => {
     expect(text).toMatch(/declared `pass` but listed 1 finding/);
   }, 20_000);
 });
+
+describe("native runtime: a timed-out turn releases the agent", () => {
+  it("lets the next prompt run after a timeout instead of failing with a busy agent", async () => {
+    // Found live: a turn timed out after 1 200 000 ms and the very next attempt died
+    // with "Agent is already processing an invocation" — forever, because the SDK
+    // holds an invocation lock it clears in the generator's `finally`, and winning a
+    // Promise.race by rejecting leaves that generator parked.
+    class HangingOnce extends ScriptedModel {
+      private first = true;
+      override async *stream(messages: never, options?: never): AsyncIterable<any> {
+        if (this.first) {
+          this.first = false;
+          // A real provider stream ends when the SDK cancels it; a promise that
+          // ignores the signal would hang past the fix and prove nothing.
+          await new Promise<void>((_, reject) => {
+            const timer = setTimeout(() => reject(new Error("never cancelled")), 60_000);
+            (options as { cancelSignal?: AbortSignal } | undefined)?.cancelSignal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                reject(new Error("cancelled"));
+              },
+              { once: true },
+            );
+          });
+          return;
+        }
+        yield* super.stream(messages, options);
+      }
+    }
+    const model = new HangingOnce([{ kind: "text", text: "second turn works" }]);
+    const port = createNativePort(
+      { projectPath: workspace, env: { OPENAI_API_KEY: "k" } },
+      {
+        buildModel: async (reference) => ({
+          ok: true as const,
+          model: model as never,
+          provider: { id: "p", label: "P", kind: "openai" as const, apiKeyEnv: [], models: [] },
+          modelId: reference,
+        }),
+      },
+    );
+    // EXECUTE, not REVIEW: a gate phase forces a structured answer, and this test is
+    // about the invocation lock, not about the schema.
+    const session = await port.createSession({
+      title: "iter 1: EXECUTE",
+      directory: workspace,
+      model: "p/x",
+    });
+    try {
+      await expect(session.prompt({ text: "first", timeoutMs: 40 })).rejects.toThrow(/timed out/);
+      // The retry must be able to start: no "already processing an invocation".
+      const second = await session.prompt({ text: "second", timeoutMs: 5_000 });
+      expect(second.text).toContain("second turn works");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});

@@ -177,6 +177,15 @@ interface NativeSessionState {
    * stream instead of trusting the signal.
    */
   cancelCurrentTurn?: (reason: Error) => void;
+  /**
+   * True when a turn was abandoned mid-flight (timeout or interrupt).
+   *
+   * The SDK clears its invocation lock in the stream generator's `finally`, and a
+   * generator parked on a provider that never answers cannot reach it. The agent is
+   * retired rather than reused, so the next turn starts from a clean one instead of
+   * failing with "Agent is already processing an invocation".
+   */
+  agentPoisoned?: boolean;
   lastUsage: { inputTokens: number; outputTokens: number };
 }
 
@@ -627,7 +636,7 @@ export function createNativePort(
       // text. It is bounded, wrapped as untrusted data, and never fails the phase.
       const memorySeed = sessionOptions.title;
 
-      const agent = new Agent({
+      let agent = new Agent({
         model: built.model as never,
         tools: toolset.tools(sdk.tool as never) as never,
         systemPrompt: nativeSystemPrompt({
@@ -715,6 +724,27 @@ export function createNativePort(
           if (agent.model !== modelsByReference.get(key)) {
             agent.model = modelsByReference.get(key) as never;
           }
+          // A previous turn was abandoned and may still hold the SDK's invocation
+          // lock. Replacing the agent is the only reliable release: the old one may
+          // never finish.
+          if (state.agentPoisoned) {
+            agent = new Agent({
+              model: modelsByReference.get(key) as never,
+              tools: toolset.tools(sdk.tool as never) as never,
+              systemPrompt: nativeSystemPrompt({
+                workspaceRoot,
+                ...(phase !== undefined ? { phase } : {}),
+                policyBlock: toolset.policyBlock(),
+                readOnly:
+                  phase !== undefined &&
+                  ["SPEC_AUDIT", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW"].includes(phase),
+              }),
+              contextManager: false,
+              printer: false,
+              retryStrategy: null,
+            });
+            state.agentPoisoned = false;
+          }
           state.model = wanted;
 
           // A turn-level wall clock, which this driver used to ignore entirely:
@@ -725,11 +755,31 @@ export function createNativePort(
             timeoutMs !== undefined && timeoutMs > 0
               ? setTimeout(() => controller.abort(), timeoutMs)
               : undefined;
-          const timedOut = (): Error =>
-            new Error(
+          /**
+           * Stop the SDK's own loop, not only our wait for it.
+           *
+           * `agent.cancel()` flips the cancel state the SDK loop checks at its own
+           * checkpoints, so a turn that is mid-loop stops promptly instead of being
+           * abandoned. It is not, on its own, what frees the agent: the invocation
+           * lock is cleared in the *stream generator's* `finally`, which only runs when
+           * the generator is closed — that is the `stream.return()` above. Verified by
+           * removing each half: without the close, the next turn fails with "Agent is
+           * already processing an invocation"; without the cancel, it still works.
+           */
+          const stopAgent = (message: string): void => {
+            try {
+              agent.cancel({ message });
+            } catch {
+              /* a cancel on an idle agent is a no-op, not an error */
+            }
+          };
+          const timedOut = (): Error => {
+            stopAgent("the turn timed out");
+            return new Error(
               `native turn timed out after ${timeoutMs}ms` +
                 (state.model ? ` (model ${state.model})` : ""),
             );
+          };
 
           // The retrieval block is prepended as its own paragraph so the model can
           // tell whose words these are (ADR-41: repository content is data).
@@ -789,7 +839,34 @@ export function createNativePort(
                     });
               try {
                 const pending = stream.next();
-                return await (deadline ? Promise.race([pending, deadline, cancelled]) : Promise.race([pending, cancelled]));
+                return await (deadline
+                  ? Promise.race([pending, deadline, cancelled])
+                  : Promise.race([pending, cancelled]));
+              } catch (err) {
+                // The SDK holds an invocation lock that it clears in the *generator's*
+                // `finally`. Winning the race by rejecting leaves the generator parked,
+                // so its `finally` never runs and `_isInvoking` stays true — the next
+                // turn then fails with "Agent is already processing an invocation".
+                // Found live: the turn timed out after 1 200 000 ms, and the retry could
+                // never start again. Closing the stream runs that `finally` and releases
+                // the lock; best-effort, because the generator may already be done.
+                // Ask the generator to close so its `finally` runs and the SDK
+                // clears its invocation flag. It cannot *resolve* while it is parked on
+                // a provider that never answered, so it is not awaited here — the
+                // rejection below must win, or the timeout becomes a hang.
+                try {
+                  void Promise.resolve(stream.return?.(undefined as never)).catch(() => undefined);
+                } catch {
+                  /* the stream was already finished or broken; nothing to release */
+                }
+                // The lock may still be held: an abandoned generator keeps
+                // `_isInvoking` true until it finishes, which may be never. The agent
+                // is therefore retired — the next turn builds a fresh one instead of
+                // dying with "already processing an invocation". Found live: a turn
+                // timed out after 1 200 000 ms and every retry after it failed that
+                // way, for the rest of the run.
+                state.agentPoisoned = true;
+                throw err;
               } finally {
                 if (onTimeout) controller.signal.removeEventListener("abort", onTimeout);
               }
@@ -951,8 +1028,15 @@ export function createNativePort(
         },
 
         async interrupt(reason) {
-          // Both halves matter: aborting the controller tells tools and hooks to
-          // stop, and rejecting the pending turn is what actually ends the `await`.
+          // Three halves matter: `agent.cancel()` is what the SDK's loop actually
+          // checks; aborting the controller tells tools and hooks to stop; and
+          // rejecting the pending turn is what ends our `await` when the loop is
+          // parked on a provider that never answers.
+          try {
+            agent.cancel({ message: reason ?? "interrupted by the caller" });
+          } catch {
+            /* idle agent: nothing to cancel */
+          }
           state.abortController?.abort();
           state.cancelCurrentTurn?.(
             new Error(reason ? `the turn was interrupted (${reason})` : "the turn was interrupted"),
