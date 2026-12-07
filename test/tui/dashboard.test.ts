@@ -2,7 +2,7 @@ import React from "react";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "./inkRender";
-import { capStreamRows, concurrentGroups, concurrentMarker, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, StreamCard } from "../../src/tui/Dashboard";
+import { capStreamRows, concurrentGroups, concurrentMarker, Dashboard, MAX_STREAM_ROWS, nextStreamMaximized, runningPhases, StreamCard } from "../../src/tui/Dashboard";
 import { runLiveTui, runTui } from "../../src/tui/app";
 import { events } from "../../src/engine/engineEvents";
 import type { CycleEngine } from "../../src/engine/cycle";
@@ -1189,7 +1189,29 @@ describe("concurrent groups in the rail", () => {
     }
   });
 
-  it("marks the first member as together and the rest with the same bracket", () => {
+
+  it("names every phase in flight, and drops the ones that finished", () => {
+    // A concurrent stage runs several at once: naming only the last one to
+    // announce itself reads as "this is the only thing running" while three are.
+    const phases = {
+      EXECUTE: { attempt: 1, durationMs: 773_000, startedAt: 1, verdict: "pass" as const },
+      VALIDATE_STEP: { attempt: 6, startedAt: 2 },
+      SECURE_CHECK: { attempt: 7, startedAt: 3 },
+      REVIEW: { attempt: 7, startedAt: 4 },
+    };
+    const order = ["EXECUTE", "VALIDATE_STEP", "SECURE_CHECK", "REVIEW"];
+
+    expect(runningPhases(phases, order, "SECURE_CHECK")).toEqual([
+      "VALIDATE_STEP",
+      "SECURE_CHECK",
+      "REVIEW",
+    ]);
+
+    // Once SECURE_CHECK is judged it leaves the list, so the header and the rail
+    // cannot disagree about it: the rail paints ✓, the header stops calling it active.
+    const judged = { ...phases, SECURE_CHECK: { ...phases.SECURE_CHECK, verdict: "pass" as const, durationMs: 346_000 } };
+    expect(runningPhases(judged, order, "SECURE_CHECK")).toEqual(["VALIDATE_STEP", "REVIEW"]);
+  });  it("marks the first member as together and the rest with the same bracket", () => {
     const groups = concurrentGroups("quality");
     expect(concurrentMarker(groups, "VALIDATE_STEP")).toBe(" ⫴ together");
     expect(concurrentMarker(groups, "SECURE_CHECK")).toBe(" ⫴");

@@ -213,6 +213,37 @@ function durationOf(entry: HistoryEntry): number | undefined {
  * A phase in no group gets nothing, and a group of one never happens (the engine
  * only groups two or more).
  */
+/**
+ * What the header calls "active": every phase currently in flight, in rail order.
+ *
+ * A concurrent stage runs several at once, so naming one of them is a half-truth —
+ * and naming the LAST one to announce itself, as the header did, is worse: it reads
+ * as "this is the only thing running" even when three are. Ordered by the profile's
+ * own sequence so the list does not jump around between renders.
+ *
+ * A phase counts as running when it announced itself and has not been given a
+ * verdict yet. A finished phase is excluded, which is what keeps the header and the
+ * rail telling the same story.
+ */
+export function runningPhases(
+  phases: Record<string, PhaseStatus>,
+  order: readonly string[],
+  currentPhase: string,
+): string[] {
+  const running = order.filter((phase) => {
+    const state = phases[phase];
+    return state !== undefined && state.startedAt !== undefined && state.verdict === undefined;
+  });
+  // A phase the profile no longer lists (a FIX turn, or a name from an older state
+  // file) still earns a mention rather than vanishing from the header.
+  if (currentPhase !== "" && !order.includes(currentPhase)) {
+    const state = phases[currentPhase];
+    if (state?.startedAt !== undefined && state.verdict === undefined) running.push(currentPhase);
+  }
+  return running;
+}
+
+
 export function concurrentMarker(groups: readonly string[][], phase: string): string | undefined {
   const group = groups.find((candidate) => candidate.includes(phase));
   if (group === undefined || group.length < 2) return undefined;
@@ -838,6 +869,8 @@ export function Dashboard({
         iterationTitle={ui.iterationTitle}
         modules={ui.iterationModules}
         currentPhase={ui.currentPhase}
+        phases={ui.phases}
+        profile={cfg.profile}
         paused={ui.paused}
         totalElapsed={totalElapsed}
         phaseElapsed={phaseElapsed}
@@ -932,6 +965,8 @@ function HeaderCard({
   iterationTitle,
   modules,
   currentPhase,
+  phases,
+  profile,
   paused,
   totalElapsed,
   phaseElapsed,
@@ -950,6 +985,10 @@ function HeaderCard({
   iterationTitle: string;
   modules: string[];
   currentPhase: string;
+  /** Per-phase state, so the header can name every phase currently in flight. */
+  phases: Record<string, PhaseStatus>;
+  /** The active profile: it owns the rail order the header reuses. */
+  profile?: ProfileName;
   paused: boolean;
   totalElapsed: number;
   phaseElapsed: number;
@@ -996,11 +1035,14 @@ function HeaderCard({
 
   const modulesLine = headerValue(modules.join(", "), Math.max(8, rowWidth - "modules: ".length - 2));
 
-  const phaseLabel = "Active Phase: ";
+  // Several phases can be in flight at once (a concurrent stage), so the header
+  // names them all instead of whichever announced itself last.
+  const active = runningPhases(phases, [...new Set<string>(phasesForProfile(profile))], currentPhase);
+  const activeLabel = active.length > 1 ? "Active Phases: " : "Active Phase: ";
   const durationLabel = ` (${formatDurationSec(phaseElapsed)})`;
-  const phaseBudget = Math.max(6, Math.min(22, Math.floor(rowWidth * 0.24)));
-  const safePhase = headerValue(currentPhase, phaseBudget);
-  const usedLeft = phaseLabel.length + safePhase.length + durationLabel.length;
+  const phaseBudget = Math.max(6, Math.min(52, Math.floor(rowWidth * 0.42)));
+  const safePhase = headerValue(active.length > 0 ? active.join(", ") : currentPhase, phaseBudget);
+  const usedLeft = activeLabel.length + safePhase.length + durationLabel.length;
   // Models live in the right cell of the phase row. The three ROLES are what the
   // cycle actually runs (ADR-80) — the judge is not decoration, it is the model
   // that reviews the increment — so the run header paints the same cells the live
@@ -1073,7 +1115,7 @@ function HeaderCard({
 
   rows.push([
     <>
-      <Text color={THEME.muted}>{phaseLabel}</Text>
+      <Text color={THEME.muted}>{activeLabel}</Text>
       <Text bold color={isFix ? THEME.thinker : THEME.info} wrap="truncate">
         {safePhase}
       </Text>
