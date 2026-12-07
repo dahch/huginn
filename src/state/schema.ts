@@ -9,6 +9,16 @@ export const historyEntrySchema = z.object({
   sessionId: z.string(),
   messageId: z.string(),
   summary: z.string(),
+  /**
+   * Findings a non-blocking verdict left behind.
+   *
+   * A `warning` lets the run continue — that is the point of the level — but the
+   * problems it named would otherwise be lost: they lived in the report prose, and
+   * nothing read them again. Recording them here keeps them in `.harness/state.json`
+   * and on `PROGRESS.md`, so a later phase (or a later session) can pick them up
+   * instead of the run pretending the increment was clean.
+   */
+  findings: z.array(z.string()).optional(),
   reportPath: z.string().optional(),
   startedAt: z.string(),
   finishedAt: z.string(),

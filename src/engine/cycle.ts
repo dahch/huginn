@@ -26,6 +26,7 @@ import {
   type Remediation,
 } from "./phases";
 import { extractJson, parseValidateStepVerdict, parseSpecAuditVerdict, parseAuditGateVerdict, judgePhase } from "./gate";
+import { normalizeStructuredVerdict } from "./verdict";
 import { hasCorrectionPlan, type CorrectionPlan } from "./correctionPlan";
 import { collectJudgeEvidence, formatJudgeEvidence } from "./judgeContext";
 import { resolveRoleAgents } from "./roles";
@@ -196,6 +197,13 @@ export interface GateInput {
   auditStatus?: Verdict | null;
   /** `spec-audit` / `validate-step` / legacy `judge`: the deterministic parser result. */
   parsed?: Verdict | null;
+  /**
+   * The model the phase runs on (ADR-80). It decides whether a second call means
+   * anything: on a `judge`-owned gate the "second opinion" would be the same model
+   * re-reading the report it just wrote, while on an `executor`-owned one it is a
+   * different reader of the author's work — a real check.
+   */
+  role?: RoleName | "none";
 }
 
 /**
@@ -236,6 +244,14 @@ export function gateDecision(input: GateInput): { verdict: Verdict; judge: boole
   // because then the report said nothing at all and failing closed blind would be
   // worse than asking.
   if (marker === null) return { verdict: "blocked", judge: true };
+  // A green report is done: nothing to classify, nothing to escalate.
+  if (marker === "pass") return { verdict: "pass", judge: false };
+  // A non-green marker on a gate the EXECUTOR owns is worth an independent read:
+  // the judge is a different model than the one that wrote the report, and
+  // `mergeAuditVerdict` lets it escalate (a "warning" it disagrees with becomes
+  // "blocked"). On a `judge`-owned gate that value disappears — the call would ask
+  // the author to grade itself — so it is skipped.
+  if (input.role === "executor") return { verdict: marker, judge: true };
   return { verdict: marker, judge: false };
 }
 
@@ -375,6 +391,32 @@ export interface CycleEngineOptions {
    */
   portFactory?: (agent: string) => RuntimePort | IAgentRuntime;
 }
+
+/**
+ * The findings a report left behind, whatever shape it used.
+ *
+ * A native runtime answers in the forced schema (`{"findings": [...]}`); a
+ * subprocess runtime writes prose under a `### Findings` heading. Both end up on
+ * the record for a `warning`, because a warning lets the run continue and the
+ * problems it named would otherwise vanish with the report.
+ */
+function findingsOf(report: string): string[] {
+  const structured = normalizeStructuredVerdict(extractJson(report));
+  if (structured && structured.findings.length > 0) return structured.findings;
+  const heading = /^#{1,4}\s*(findings|issues|problems)\b.*$/im.exec(report);
+  if (!heading) return [];
+  const rest = report.slice(heading.index + heading[0].length);
+  const next = /^#{1,4}\s/m.exec(rest);
+  const section = next ? rest.slice(0, next.index) : rest;
+  return section
+    .split("\n")
+    .map((line) => line.replace(/^\s*[-*+]\s+/, "").trim())
+    .filter((line) => line !== "" && !line.startsWith("```"))
+    .slice(0, MAX_DEFERRED_FINDINGS);
+}
+
+/** How many deferred findings are kept on one history entry. */
+const MAX_DEFERRED_FINDINGS = 20;
 
 export class CycleEngine {
   private cfg: RunConfig;
@@ -2195,6 +2237,7 @@ export class CycleEngine {
         structural,
         auditStatus: marker,
         parsed,
+        role: step.role,
       });
       let verdict = gate.verdict;
       if (gate.judge) {
@@ -2574,6 +2617,10 @@ export class CycleEngine {
       phase: step.phase,
       attempt,
       verdict: result.verdict,
+      // A warning continues, so nothing would ever look at what it complained
+      // about: the findings travelled in the report prose and died there. Keep
+      // them on the record, so a later phase or session can act on them.
+      ...(result.verdict === "warning" ? { findings: findingsOf(result.raw) } : {}),
       model: result.model,
       sessionId: result.sessionId,
       messageId: result.messageId,

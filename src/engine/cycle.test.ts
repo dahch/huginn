@@ -1464,6 +1464,30 @@ describe("gateDecision", () => {
     }
   });
 
+
+  it("pays the second call only where it buys an independent read", () => {
+    // The judge role already writes REVIEW/SECURE_CHECK, so a second call there
+    // asks the author to grade itself. TEST_MODULE runs on the EXECUTOR, so the
+    // same call is a different model reading the author's work — and it can
+    // escalate the marker (mergeAuditVerdict takes the more severe of the two).
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning", role: "judge" })).toEqual({
+      verdict: "warning",
+      judge: false,
+    });
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "blocked", role: "judge" })).toEqual({
+      verdict: "blocked",
+      judge: false,
+    });
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: "warning", role: "executor" })).toEqual({
+      verdict: "warning",
+      judge: true,
+    });
+    // A missing marker always costs a turn: nothing was stated at all.
+    expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: null, role: "judge" })).toEqual({
+      verdict: "blocked",
+      judge: true,
+    });
+  });
   it("fails closed on a missing marker", () => {
     expect(gateDecision({ gate: "audit-status", blocking: true, auditStatus: null })).toEqual({
       verdict: "blocked",
@@ -1660,5 +1684,50 @@ describe("COMMIT_ALL mode", () => {
 
     // Two attempts, not five: the second proved the failure is deterministic.
     expect(calls).toBe(2);
+  }, 20_000);
+});
+
+describe("deferred findings", () => {
+  it("keeps the findings of a warning that let the run continue", async () => {
+    // A warning does not block, so nothing would ever read what it complained
+    // about: the findings lived in the report prose and died there. They now ride
+    // on the history entry, which is what `PROGRESS.md` renders as "deferred".
+    const client = {
+      session: {
+        create: async () => ({ id: "ses_test" }),
+        get: async () => ({}),
+        abort: async () => {},
+        prompt: async (params: Record<string, unknown>) => {
+          const body = params.body as { parts?: Array<{ text?: string }> } | undefined;
+          const text = body?.parts?.[0]?.text ?? "";
+          let reply = "REPORT\n\n### Audit status: 🟢 PASS";
+          if (isValidateStepPrompt(text)) {
+            reply = VALIDATE_STEP_PASS_REPORT;
+          } else if (/code review/i.test(text)) {
+            reply = [
+              "REVIEW",
+              "",
+              "### Findings",
+              "- [MINOR] the validator does not anchor its regex",
+              "- [MINOR] two docs still describe the old install path",
+              "",
+              "### Audit status: 🟡 WARNING",
+            ].join("\n");
+          }
+          return { info: { id: "msg", error: undefined }, parts: [{ type: "text", text: reply }] };
+        },
+      },
+    } as unknown as OpencodeClient;
+
+    const engine = new CycleEngine({ cfg: makeCfg(), client, plan: makePlan() });
+    const outcome = await engine.run();
+
+    expect(outcome.reason).toBe("completed");
+    const entry = engine.getState().history.find((h) => h.phase === "REVIEW");
+    expect(entry?.verdict).toBe("warning");
+    expect(entry?.findings).toEqual([
+      "[MINOR] the validator does not anchor its regex",
+      "[MINOR] two docs still describe the old install path",
+    ]);
   }, 20_000);
 });
