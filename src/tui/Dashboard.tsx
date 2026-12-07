@@ -1176,11 +1176,15 @@ function PipelineCard({
         let color: string | undefined = THEME.muted;
         let badge = "";
 
-        if (isCurrent) {
-          icon = spinner;
-          color = isFix ? THEME.thinker : THEME.accentStrong;
-          badge = `(${formatDurationSec(phaseElapsed)})`;
-        } else if (st?.verdict) {
+        // A phase that already has a verdict is DONE, even if it is still the last
+        // one to have announced itself. Found live: SECURE_CHECK passed and the rail
+        // kept painting the spinner and a running clock over it, because `isCurrent`
+        // was tested first — and in a concurrent stage `currentPhase` stays on the
+        // last phase to start until another one does. The verdict now wins.
+        //
+        // A retry is safe from this: `phaseStart` REPLACES the entry with
+        // `{ attempt, startedAt }`, so a re-run has no verdict until it earns one.
+        if (st?.verdict) {
           icon = verdictIcon(st.verdict);
           color = THEME[verdictToken(st.verdict)];
           badge =
@@ -1193,6 +1197,10 @@ function PipelineCard({
                 : st.verdict === "blocked"
                   ? "blocked"
                   : "skip";
+        } else if (isCurrent) {
+          icon = spinner;
+          color = isFix ? THEME.thinker : THEME.accentStrong;
+          badge = `(${formatDurationSec(phaseElapsed)})`;
         }
 
         // The pipeline reads as a journey, not a list: every phase hangs off the

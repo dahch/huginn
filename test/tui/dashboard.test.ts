@@ -925,6 +925,45 @@ describe("run dashboard controls", () => {
     for (const phase of done) expect(output).toContain(phase);
     expect(output).not.toContain("0%");
   });
+
+  it("marks a phase as passed even while it is still the last one to start", async () => {
+    // Found live: SECURE_CHECK passed, the footer said "✓ SECURE_CHECK · verdict:
+    // pass", and the rail kept the spinner and a running clock over it. In a
+    // concurrent stage `currentPhase` stays on the last phase to announce itself
+    // until another does, so `isCurrent` used to win over a verdict that existed.
+    const harness = await mountRun(createEngine());
+    const at = new Date().toISOString();
+    events.emit("phaseStart", { iteration: 1, totalIterations: 1, title: "t", phase: "SECURE_CHECK", attempt: 7 });
+    await tick(60);
+    events.emit("phaseEnd", {
+      result: {
+        iteration: 1,
+        phase: "SECURE_CHECK",
+        attempt: 7,
+        model: "a/b",
+        sessionId: "s",
+        messageId: "m",
+        summary: "clean",
+        raw: "### Audit status: 🟢 PASS",
+        startedAt: at,
+        finishedAt: at,
+      },
+    });
+    events.emit("verdict", { iteration: 1, phase: "SECURE_CHECK", verdict: "pass", attempt: 7, durationMs: 346_000 });
+    await tick(140);
+    harness.unmount();
+
+    const output = harness.output();
+    // The rail row, not the header ("Active Phase: …") nor the footer pill.
+    const rail = output
+      .split("\n")
+      .find((line) => line.includes("SECURE_CHECK") && /[├└]─/.test(line));
+    expect(rail, "the rail must list SECURE_CHECK").toBeDefined();
+    // A pass earns the check glyph, not the spinner and a running clock.
+    expect(rail).toContain("✓");
+    expect(rail).toContain("[att 7]");
+    expect(rail).not.toContain("(00:00)");
+  });
   it("copies the report through exactly one OSC 52 sequence on `y`", async () => {
     const harness = await mountRun(createEngine());
     events.emit("phaseEnd", {
